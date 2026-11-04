@@ -705,6 +705,14 @@
 
   cargarMomentos();
 
+  // Al marcar o desmarcar la casilla después de probar la consulta, se vuelve a
+  // contar: el envío sale con la casilla como esté y el total debe coincidir.
+  confirmarReenvioEl.addEventListener('change', () => {
+    if (!previewData) return;
+    sendBtn.disabled = true;
+    previewBtn.click();
+  });
+
   // ========== PROBAR CONSULTA ==========
   previewBtn.addEventListener('click', async () => {
     const payload = getPayload();
@@ -749,16 +757,15 @@
         phoneBubble.classList.remove('is-placeholder');
       }
 
+      // Sin la casilla, los que ya recibieron hoy se excluyen y el resto sale; con la casilla se les reenvía.
       if (validacionData.duplicados > 0 && !payload.confirmar_reenvio) {
         document.getElementById('duplicateFlag').className = 'sms-flag warning';
-        document.getElementById('duplicateFlag').querySelector('span').innerHTML = `<strong>⚠️ ${validacionData.duplicados} clientes ya recibieron SMS hoy</strong><span style="display:block;font-size:0.78rem;color:#721C24;margin-top:2px;"><i class="fas fa-info-circle"></i> Marca la casilla para reenviar.</span>`;
-        sendBtn.disabled = true;
-        confirmarReenvioEl.checked = false;
+        document.getElementById('duplicateFlag').querySelector('span').innerHTML = `<strong>⚠️ ${validacionData.duplicados} clientes ya recibieron SMS hoy: se excluyen</strong><span style="display:block;font-size:0.78rem;color:#8A5A00;margin-top:2px;"><i class="fas fa-info-circle"></i> ${validacionData.a_enviar || 0} números listos. Marca la casilla si quieres reenviarles.</span>`;
       } else {
         document.getElementById('duplicateFlag').className = 'sms-flag success';
         document.getElementById('duplicateFlag').querySelector('span').innerHTML = `<strong>✅ Validación completada</strong><span style="display:block;font-size:0.78rem;color:#155724;margin-top:2px;"><i class="fas fa-check-circle"></i> ${validacionData.a_enviar || 0} números listos.</span>`;
-        sendBtn.disabled = (validacionData.a_enviar === 0);
       }
+      sendBtn.disabled = (validacionData.a_enviar === 0);
 
       showToast(validacionData.a_enviar === 0 ? '⚠️ Sin destinatarios' : `✅ ${validacionData.a_enviar} listos`, validacionData.a_enviar === 0 ? 'warning' : 'success', 3000);
     } catch (error) {

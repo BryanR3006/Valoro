@@ -982,10 +982,12 @@
     if (vistaIndice < vistaPrevia.length - 1) { vistaIndice++; pintarVistaPrevia(); }
   });
   [queryEl, asuntoEl, plantillaEl].forEach(el => el.addEventListener('input', vistaPreviaVencida));
+  // Al marcar o desmarcar la casilla después de probar la consulta, se vuelve a
+  // contar: el envío sale con la casilla como esté y el total debe coincidir.
   confirmarReenvioEl.addEventListener('change', () => {
-    if (previewData && confirmarReenvioEl.checked) {
-      showToast('🔁 Vuelve a "Probar consulta" para incluir a los que ya recibieron correo hoy.', 'info', 5000);
-    }
+    if (!previewData) return;
+    sendBtn.disabled = true;
+    previewBtn.click();
   });
 
   // ========== PROBAR CONSULTA ==========
@@ -1025,15 +1027,14 @@
       mostrarVistaPrevia(data.preview || []);
       
       // 🆕 Manejar flag de duplicados
+      // Sin la casilla, los que ya recibieron hoy se excluyen y el resto sale; con la casilla se les reenvía.
       if (data.duplicados > 0 && !payload.confirmar_reenvio) {
         document.getElementById('duplicateFlag').className = 'em-duplicate-flag warning';
         document.getElementById('duplicateFlag').querySelector('span').innerHTML = `
-          <strong>⚠️ ${data.duplicados} emails ya recibieron correo hoy</strong>
-          <span style="display:block;font-size:0.78rem;color:#721C24;margin-top:2px;">
-            <i class="fas fa-info-circle"></i> Marca la casilla para confirmar el reenvío.
+          <strong>⚠️ ${data.duplicados} emails ya recibieron correo hoy: se excluyen</strong>
+          <span style="display:block;font-size:0.78rem;color:#8A5A00;margin-top:2px;">
+            <i class="fas fa-info-circle"></i> ${data.a_enviar || 0} emails listos para enviar. Marca la casilla si quieres reenviarles.
           </span>`;
-        sendBtn.disabled = true;
-        confirmarReenvioEl.checked = false;
       } else {
         document.getElementById('duplicateFlag').className = 'em-duplicate-flag success';
         document.getElementById('duplicateFlag').querySelector('span').innerHTML = `
@@ -1041,8 +1042,8 @@
           <span style="display:block;font-size:0.78rem;color:#155724;margin-top:2px;">
             <i class="fas fa-check-circle"></i> ${data.a_enviar || 0} emails listos para enviar.
           </span>`;
-        sendBtn.disabled = (totalAEnviar === 0) || variablesConProblema > 0;
       }
+      sendBtn.disabled = (totalAEnviar === 0) || variablesConProblema > 0;
       
       showToast(totalAEnviar === 0 ? '⚠️ Sin destinatarios' : `✅ ${totalAEnviar} emails listos`, 
         totalAEnviar === 0 ? 'warning' : 'success', 3000);
