@@ -36,9 +36,13 @@ PATRONES = (
                  r"remotedisconnected|winerror 100(?:60|61|54|65)|error de red|"
                  r"ssl: |sslerror|eof occurred"),
 )
+# Dentro de "conexion": el servicio contestó la conexión y la cerró sin responder
+# (no es falta de internet ni demora). Solo cambia el mensaje, no la causa.
+CORTADA = r"remotedisconnected|connection aborted|connection ?reset|10054|forzado la interrupci|forcibly closed"
 
 MENSAJES = {
     "conexion": "Sin conexión con {servicio}: no respondió a tiempo. Revisa el internet del equipo o intenta en unos minutos.",
+    "cortada": "{Servicio} cortó la conexión sin responder. Suele ser momentáneo: intenta en unos minutos.",
     "limite": "{Servicio} no deja hacer tantas peticiones seguidas (límite de la API). Espera unos minutos e intenta de nuevo.",
     "saldo": "Sin saldo en {servicio}: recarga la cuenta para poder enviar.",
     "credenciales": "{Servicio} rechazó la clave de acceso (api_key en config.json): revísala.",
@@ -107,6 +111,8 @@ def explicar_error(exc, servicio=None, bigquery=None) -> str:
     tipo = tipo_error(exc)
     if tipo in MENSAJES:
         nombre = _servicio(texto.lower(), servicio)
+        if tipo == "conexion" and re.search(CORTADA, texto.lower()) and not re.search(r"timed out|timeout", texto.lower()):
+            tipo = "cortada"
         return MENSAJES[tipo].format(servicio=nombre, Servicio=nombre[:1].upper() + nombre[1:])
     if tipo == "consulta":
         return _corto(bigquery(exc) if bigquery else f"Error de BigQuery: {getattr(exc, 'message', texto)}")

@@ -33,6 +33,16 @@ REINTENTOS_CONEXION = 4
 # tumbó un email programado y dejó la recurrente en error.
 INTENTOS_LECTURA = 3
 ESPERAS_LECTURA = (2, 5)  # segundos antes del 2.º y del 3.er intento
+# La API (Apache) cierra a los 5 s las conexiones que nadie usa (medido el
+# 03/11/2026). Una petición que sale justo cuando la está cerrando se pierde sin
+# respuesta (RemoteDisconnected): el 27/10, 30/10 y 03/11/2026 el turno de las
+# 10:00 de MOM6 falló así en contacts/suscribe, que sale por la conexión que
+# queda quieta mientras los contactos se cargan por otras, y las tres veces la
+# carga tardó unos 5 s. Una conexión quieta más de 3 s no se reusa: se abre otra.
+CONEXION_QUIETA_MAXIMA = 3
+# contacts/suscribe solo agrega contactos a la lista (no envía nada): si la
+# conexión se corta se repite con otra conexión.
+INTENTOS_SUSCRIBIR = 3
 
 # Campos personalizados: casi nunca cambian. Se guardan los últimos leídos (en
 # memoria y en disco, por cuenta) para seguir enviando si la API no los entrega.
@@ -110,9 +120,15 @@ class EmailClient:
     def session(self) -> requests.Session:
         """
         Sesión HTTP de este hilo (los contactos se cargan en paralelo y una
-        sesión no se comparte entre hilos), con reintentos de conexión.
+        sesión no se comparte entre hilos), con reintentos de conexión. Si la
+        última petición del hilo fue hace más de CONEXION_QUIETA_MAXIMA, se
+        sueltan sus conexiones abiertas: la API ya pudo cerrarlas.
         """
         sesion = getattr(self._hilo, "sesion", None)
+        ahora = time.monotonic()
+        if sesion is not None and ahora - self._hilo.ultimo_uso > CONEXION_QUIETA_MAXIMA:
+            sesion.close()  # la sesión sigue sirviendo: la próxima petición abre una conexión nueva
+        self._hilo.ultimo_uso = ahora
         if sesion is None:
             sesion = requests.Session()
             sesion.headers.update({
@@ -283,6 +299,8 @@ class EmailClient:
         """
         Suscribe contactos a una lista.
         POST /v1/contacts/suscribe
+        Si la conexión se corta (RemoteDisconnected, conexión reiniciada) se
+        repite: no envía nada, solo agrega a la lista. Si tarda no se repite.
         """
         url = f"{BASE_URL}/contacts/suscribe"
         data = {"listId": list_id}
@@ -291,7 +309,20 @@ class EmailClient:
             data[f"contactsIds[{i}]"] = cid
         
         try:
-            resp = self.session.post(url, data=data, timeout=(TIMEOUT_CONEXION, 60))
+            for intento in range(1, INTENTOS_SUSCRIBIR + 1):
+                try:
+                    resp = self.session.post(url, data=data, timeout=(TIMEOUT_CONEXION, 60))
+                    break
+                except requests.exceptions.ConnectTimeout:
+                    raise  # ya se reintentó al conectar (REINTENTOS_CONEXION)
+                except requests.exceptions.ConnectionError as e:
+                    if intento == INTENTOS_SUSCRIBIR:
+                        raise
+                    logger.warning(f"⚠️ La API de email cortó la conexión suscribiendo {len(contact_ids)} "
+                                   f"contacto(s) ({type(e).__name__}): intento {intento + 1} de "
+                                   f"{INTENTOS_SUSCRIBIR} con otra conexión")
+                    self.session.close()
+                    time.sleep(2)
             result = resp.json()
             
             if result.get("status") == "ok":
