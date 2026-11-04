@@ -25,14 +25,25 @@
   .hp-tabla { width: 100%; min-width: 1100px; font-size: 0.84rem; }
   .hp-tabla th { white-space: nowrap; text-transform: uppercase; font-size: 0.68rem; letter-spacing: 0.04em; }
   .hp-tabla td { vertical-align: middle; }
-  .hp-id { color: var(--primary); background: var(--primary-light); padding: 2px 8px; border-radius: 4px; font-size: 0.78rem; font-weight: 700; }
   .hp-nombre strong { display: block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hp-nombre small { color: var(--text-muted); font-size: 0.72rem; }
+  /* Mensaje completo; si es largo, se recorre con su propia barra */
   .hp-mensaje {
-    max-width: 280px; color: var(--text-secondary); cursor: pointer;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    min-width: 320px; max-width: 480px; max-height: 7.4em; overflow-y: auto; padding-right: 6px;
+    color: var(--text-secondary); cursor: pointer; line-height: 1.45;
+    white-space: pre-wrap; word-break: break-word;
+    scrollbar-width: thin; scrollbar-color: var(--border) transparent;
   }
+  .hp-mensaje::-webkit-scrollbar { width: 6px; }
+  .hp-mensaje::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
   .hp-mensaje:hover { color: var(--primary); }
+  /* Ventanita con el mensaje completo al pasar el mouse (el title del navegador corta los largos) */
+  .hp-tip {
+    display: none; position: fixed; z-index: 3000; max-width: 480px; max-height: 60vh; overflow-y: auto;
+    background: var(--valoro-fondo); color: #fff; border-radius: var(--radius-sm); box-shadow: var(--shadow-xl);
+    padding: 10px 14px; font-size: 0.82rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+    scrollbar-width: thin; scrollbar-color: #2f7d1e transparent;
+  }
   .hp-cuando { white-space: nowrap; }
   .hp-cuando small { display: block; color: var(--text-muted); font-size: 0.72rem; }
   .hp-ejec { white-space: nowrap; font-size: 0.8rem; }
@@ -353,7 +364,7 @@
       canal: 'email', id: String(p.id), etiquetaId: String(p.id).slice(0, 8),
       campana: p.campana || '', usuario: p.usuario || '',
       tipo: recurrente ? 'recurrente' : 'simple',
-      mensaje: p.plantilla || '', asunto: p.asunto || '',
+      mensaje: p.plantilla || '', asunto: p.asunto || '', textoEmail: textoPlano(p.plantilla || ''),
       cuando: recurrente ? esc(ValoroHorarios.texto(p.hora_inicio, p.intervalo_minutos, p.hora_fin)) : fmtColombia(p.fecha_programada),
       cuandoDetalle: recurrente ? (p.fecha_fin ? 'Hasta el ' + p.fecha_fin : 'Sin fecha de fin') : 'Una sola vez',
       estado: p.estado, error: p.ultimo_error || '',
@@ -417,8 +428,21 @@
     }));
   }
 
+  // Texto del HTML de un email (sin estilos ni scripts), con un salto por bloque.
+  function textoPlano(html) {
+    if (!html) return '';
+    const conSaltos = html.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|tr|li|h[1-6]|table)>/gi, '$&\n');
+    const doc = new DOMParser().parseFromString(conSaltos, 'text/html');
+    doc.querySelectorAll('style, script, title').forEach(n => n.remove());
+    return (doc.body ? doc.body.textContent : '').split('\n')
+      .map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean).join('\n');
+  }
+
   function textoMensaje(p) {
-    if (p.canal === 'email') return p.asunto ? 'Asunto: ' + p.asunto : '(sin asunto)';
+    if (p.canal === 'email') {
+      const asunto = p.asunto ? 'Asunto: ' + p.asunto : '(sin asunto)';
+      return p.textoEmail ? asunto + '\n\n' + p.textoEmail : asunto;
+    }
     return p.mensaje;
   }
 
@@ -432,7 +456,44 @@
     return `<span class="si"><i class="fas fa-check"></i> Sí</span><small>${esc(p.ejecucion)}</small><small>${enviados} enviados${p.destinatarios ? ' de ' + p.destinatarios : ''}</small>`;
   }
 
+  // ========== VENTANITA DEL MENSAJE ==========
+  // Muestra el mensaje completo al pasar el mouse; sigue abierta si el mouse entra en ella
+  // (para recorrer los largos) y se cierra al salir, al hacer clic o al mover la página.
+  const tip = document.createElement('div');
+  tip.className = 'hp-tip';
+  document.body.appendChild(tip);
+  let tipMostrar = null, tipOcultar = null;
+
+  function ocultarTip() {
+    clearTimeout(tipMostrar); clearTimeout(tipOcultar);
+    tip.style.display = 'none';
+  }
+  function programarOcultarTip() {
+    clearTimeout(tipMostrar);
+    tipOcultar = setTimeout(ocultarTip, 150);
+  }
+  function mostrarTip(el) {
+    clearTimeout(tipOcultar); clearTimeout(tipMostrar);
+    tipMostrar = setTimeout(() => {
+      const p = buscar(el.dataset.clave);
+      if (!p || !el.isConnected) return;
+      tip.textContent = textoMensaje(p) || '—';
+      tip.style.display = 'block';
+      tip.scrollTop = 0;
+      const r = el.getBoundingClientRect(), t = tip.getBoundingClientRect();
+      const abajo = r.bottom + 6 + t.height <= window.innerHeight - 8;
+      tip.style.left = Math.max(8, Math.min(r.left, window.innerWidth - t.width - 8)) + 'px';
+      tip.style.top = (abajo ? r.bottom + 6 : Math.max(8, r.top - 6 - t.height)) + 'px';
+    }, 250);
+  }
+  tip.addEventListener('mouseenter', () => clearTimeout(tipOcultar));
+  tip.addEventListener('mouseleave', programarOcultarTip);
+  window.addEventListener('scroll', e => {
+    if (e.target !== tip && !(e.target.classList && e.target.classList.contains('hp-mensaje'))) ocultarTip();
+  }, true);
+
   function pintar() {
+    ocultarTip();
     pintarResumen();
     const filas = filtradas();
     $('hpTotal').textContent = filas.length;
@@ -446,18 +507,17 @@
     $('hpLista').innerHTML = `
       <table class="table hp-tabla">
         <thead><tr>
-          <th>ID</th><th>Canal</th><th>Campaña</th><th>Mensaje</th><th>Tipo</th>
+          <th>Canal</th><th>Campaña</th><th>Mensaje</th><th>Tipo</th>
           <th>Fecha / hora</th><th>¿Se ejecutó?</th><th>Estado</th><th style="text-align:center;">Acciones</th>
         </tr></thead>
         <tbody>${filas.map(p => `
           <tr>
-            <td><code class="hp-id" title="${esc(p.id)}">${esc(p.etiquetaId)}</code></td>
             <td><span class="badge hp-canal-${p.canal}"><i class="fas ${p.canal === 'sms' ? 'fa-sms' : 'fa-envelope'}"></i> ${p.canal === 'sms' ? 'SMS' : 'Email'}</span></td>
             <td class="hp-nombre">
               <strong title="${esc(p.campana)}">${esc(p.campana) || 'Sin nombre'}</strong>
               <small>${esc(p.usuario) || 'Sin responsable'}${p.idCampana || p.idMensaje ? ' · ' + esc([p.idCampana, p.idMensaje].filter(Boolean).join(' / ')) : ''}</small>
             </td>
-            <td><div class="hp-mensaje ver-btn" data-clave="${p.canal}:${esc(p.id)}" title="Ver el mensaje completo">${esc(textoMensaje(p)) || '—'}</div></td>
+            <td><div class="hp-mensaje ver-btn" data-clave="${p.canal}:${esc(p.id)}">${esc(textoMensaje(p)) || '—'}</div></td>
             <td>${p.tipo === 'recurrente'
                 ? '<span class="badge badge-info"><i class="fas fa-sync-alt"></i> Recurrente</span>'
                 : '<span class="badge badge-primary"><i class="fas fa-clock"></i> Simple</span>'}</td>
@@ -477,7 +537,11 @@
         </tbody>
       </table>`;
     const lista = $('hpLista');
-    lista.querySelectorAll('.ver-btn').forEach(b => b.addEventListener('click', () => abrirVer(buscar(b.dataset.clave))));
+    lista.querySelectorAll('.hp-mensaje').forEach(m => {
+      m.addEventListener('mouseenter', () => mostrarTip(m));
+      m.addEventListener('mouseleave', programarOcultarTip);
+    });
+    lista.querySelectorAll('.ver-btn').forEach(b => b.addEventListener('click', () => { ocultarTip(); abrirVer(buscar(b.dataset.clave)); }));
     lista.querySelectorAll('.editar-btn').forEach(b => b.addEventListener('click', () => abrirEditar(buscar(b.dataset.clave))));
     lista.querySelectorAll('.cancelar-btn').forEach(b => b.addEventListener('click', () => accion(buscar(b.dataset.clave), 'cancelar')));
     lista.querySelectorAll('.reintentar-btn').forEach(b => b.addEventListener('click', () => accion(buscar(b.dataset.clave), 'reintentar')));
