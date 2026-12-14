@@ -1,0 +1,234 @@
+/* ============================================
+   VALORO · Tema oscuro
+   Todo el diseño del tema oscuro en un solo archivo. Se carga DESPUÉS de
+   valoro.css (login y plantilla base) y gana sobre él. Los colores salen
+   de la paleta de :root: nada de colores sueltos en las páginas.
+   Reparto del color: verde = acento (botón principal, activo, foco de
+   inputs); dorado = eslogan, títulos de sección, avisos y foco con
+   teclado; turquesa = enlaces e info; coral = peligro y errores. Los
+   fondos y tarjetas son verde casi negro, nunca verde neón.
+   Animaciones: solo transform y opacity (salvo el trazo del logo), y con
+   prefers-reduced-motion todo queda quieto y visible.
+   ============================================ */
+
+:root {
+  /* ══════════ PALETA ══════════ */
+  --bg: #081c12;            /* fondo base: verde casi negro */
+  --bg-2: #0f2e1b;          /* fondo secundario */
+  --bg-3: #1b4a22;          /* luz del degradado de fondo */
+  --green: #a6f23a;         /* acento Valoro (neón del logo) */
+  --green-2: #7ed321;
+  --gold: #f2b705;
+  --line: #9c8a3a;          /* aros decorativos */
+  --teal: #2ec4b6;
+  --coral: #ff6b5e;
+  --text: #eef8e6;
+  --muted: #a9c79a;
+  --placeholder: #96b489;   /* 4,6:1 sobre los campos */
+  --text-on-green: #0a2412; /* texto sobre el verde (12:1) */
+  --field: rgba(255, 255, 255, 0.06);
+  --border: rgba(166, 242, 58, 0.22);
+  --glass: linear-gradient(160deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02));
+
+  /* ══════════ TIPOGRAFÍA ══════════ */
+  --font-ui: "Manrope", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Fredoka", "Nunito", "Arial Rounded MT Bold", sans-serif;
+
+  /* ══════════ MOVIMIENTO ══════════ */
+  --ease-out: cubic-bezier(.2, .9, .3, 1);
+
+  color-scheme: dark;
+}
+
+/* ===== BASE ===== */
+::selection { background: rgba(166, 242, 58, 0.28); color: var(--text); }
+:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
+
+@keyframes vt-entra { from { opacity: 0; transform: translateY(24px); } to { opacity: 1; transform: none; } }
+@keyframes vt-gira { to { transform: rotate(360deg); } }
+
+
+/* ══════════════════════════════════════════════════════
+   LOGIN (templates/login.html, body.pagina-login)
+   Marca a la izquierda con el logo animado, tarjeta de vidrio a la derecha.
+   Bajo 900 px queda apilado y sin los chips.
+   ══════════════════════════════════════════════════════ */
+body.pagina-login { min-height: 100vh; margin: 0; overflow-x: hidden; background: var(--bg);
+                    color: var(--text); font-family: var(--font-ui); font-size: 1rem; }
+
+/* ----- Fondo: degradado, aros que giran o se desplazan y chispas que suben ----- */
+.login-fondo { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none;
+               background: radial-gradient(90% 120% at 20% 0%, var(--bg-3) 0%, var(--bg-2) 45%, var(--bg) 100%); }
+.login-aro { position: absolute; border-radius: 50%; border: 1.5px solid var(--line); opacity: .35; }
+.login-aro.a1 { width: 520px; height: 520px; top: -260px; left: 38%; animation: vt-gira 40s linear infinite; }
+.login-aro.a2 { width: 900px; height: 900px; bottom: -520px; left: -280px; border-width: 60px;
+                border-color: rgba(166, 242, 58, 0.12); animation: login-deriva 14s ease-in-out infinite alternate; }
+.login-aro.a3 { width: 380px; height: 380px; bottom: -140px; right: -120px; border-color: rgba(242, 183, 5, 0.18);
+                animation: login-deriva 10s ease-in-out infinite alternate-reverse; }
+.login-chispa { position: absolute; width: 4px; height: 4px; border-radius: 50%; background: var(--green); opacity: 0;
+                box-shadow: 0 0 8px var(--green); animation: login-sube 9s linear infinite; }
+.login-chispa:nth-of-type(1) { left: 8%; bottom: 5%; }
+.login-chispa:nth-of-type(2) { left: 22%; bottom: 12%; animation-delay: 2.5s; }
+.login-chispa:nth-of-type(3) { left: 41%; bottom: 3%; animation-delay: 5s; }
+.login-chispa:nth-of-type(4) { left: 58%; bottom: 9%; animation-delay: 1.2s; }
+.login-chispa:nth-of-type(5) { left: 74%; bottom: 4%; animation-delay: 3.8s; }
+.login-chispa:nth-of-type(6) { left: 90%; bottom: 14%; animation-delay: 6.4s; }
+@keyframes login-deriva { to { transform: translate(40px, -30px) scale(1.05); } }
+@keyframes login-sube { 0% { opacity: 0; transform: translateY(0); } 15% { opacity: .7; }
+                        100% { opacity: 0; transform: translateY(-60vh); } }
+
+/* ----- Distribución ----- */
+.login-pagina { position: relative; z-index: 1; min-height: 100vh; display: grid; grid-template-columns: 1.15fr 1fr;
+                align-items: center; gap: 40px; padding: 40px max(24px, 5vw); }
+.login-marca { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 18px; min-width: 0; }
+.login-marca h1 { margin: 0; font-weight: 800; font-size: clamp(22px, 2.6vw, 34px); letter-spacing: -.01em;
+                  text-wrap: balance; color: var(--text); }
+.login-marca p { margin: 0; color: var(--muted); font-size: clamp(15px, 1.3vw, 18px); }
+.login-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; max-width: 560px; margin-top: 6px; }
+.login-chip { display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; border-radius: 999px;
+              font-weight: 800; font-size: 15px; color: var(--green); background: rgba(166, 242, 58, 0.08);
+              border: 1px solid var(--border); transition: transform .2s, background .2s, box-shadow .2s; }
+.login-chip:hover { transform: translateY(-2px); background: rgba(166, 242, 58, 0.16); box-shadow: 0 6px 18px rgba(166, 242, 58, 0.18); }
+.login-chip svg { width: 16px; height: 16px; fill: currentColor; }
+
+/* ----- Tarjeta de ingreso: vidrio oscuro ----- */
+.login-tarjeta { width: 100%; max-width: 440px; justify-self: center; padding: 40px 36px; border-radius: 22px;
+                 background: var(--glass); border: 1px solid var(--border);
+                 backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); box-shadow: 0 30px 60px rgba(0, 0, 0, 0.35); }
+.login-tarjeta h2 { margin: 0 0 6px; font-size: 30px; font-weight: 800; color: var(--text); }
+.login-sub { margin: 0 0 28px; color: var(--muted); }
+.login-campo { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; }
+.login-campo label { margin: 0; font-weight: 600; font-size: 14px; color: var(--text); }
+.login-input { position: relative; }
+.login-icono { position: absolute; left: 16px; top: 50%; transform: translateY(-50%); width: 18px; height: 18px;
+               fill: var(--muted); transition: fill .2s; pointer-events: none; }
+.login-input input { width: 100%; font: 500 16px var(--font-ui); color: var(--text); background: var(--field);
+                     border: 1.5px solid transparent; border-radius: 12px; padding: 15px 48px 15px 46px; outline: none;
+                     transition: border-color .2s, box-shadow .2s, background .2s; }
+.login-input input::placeholder { color: var(--placeholder); }
+.login-input input:focus { border-color: var(--green); background: rgba(166, 242, 58, 0.06); box-shadow: 0 0 0 4px rgba(166, 242, 58, 0.15); }
+.login-input:focus-within .login-icono { fill: var(--green); }
+.login-input input:-webkit-autofill { -webkit-text-fill-color: var(--text); -webkit-box-shadow: 0 0 0 40px #13321d inset; caret-color: var(--text); }
+.login-ojo { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); background: none; border: 0; padding: 8px;
+             cursor: pointer; border-radius: 8px; line-height: 0; }
+.login-ojo svg { width: 20px; height: 20px; fill: var(--muted); }
+.login-ojo:hover svg, .login-ojo:focus-visible svg { fill: var(--green); }
+.login-ojo .ojo-cerrado, .login-ojo[aria-pressed="true"] .ojo-abierto { display: none; }
+.login-ojo[aria-pressed="true"] .ojo-cerrado { display: block; }
+
+/* Botón Ingresar: verde con destello periódico; spinner al enviar. */
+.login-btn { position: relative; overflow: hidden; width: 100%; margin-top: 8px; display: flex; align-items: center; justify-content: center;
+             font: 800 17px var(--font-ui); color: var(--text-on-green); background: linear-gradient(135deg, var(--green), var(--green-2));
+             border: 0; border-radius: 12px; padding: 16px; cursor: pointer; box-shadow: 0 10px 24px rgba(126, 211, 33, 0.25);
+             transition: transform .15s, box-shadow .2s; }
+.login-btn:hover { transform: translateY(-2px); box-shadow: 0 14px 30px rgba(126, 211, 33, 0.4); }
+.login-btn:active { transform: none; }
+.login-btn-txt { display: inline-flex; align-items: center; gap: 10px; }
+.login-btn svg { width: 18px; height: 18px; fill: currentColor; }
+.login-btn::after { content: ""; position: absolute; top: 0; left: 0; width: 40%; height: 100%; pointer-events: none;
+                    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
+                    transform: translateX(-150%) skewX(-20deg); animation: login-destello 4s 6s ease-in-out infinite; }
+@keyframes login-destello { 0% { transform: translateX(-150%) skewX(-20deg); }
+                            25%, 100% { transform: translateX(325%) skewX(-20deg); } }
+.login-btn.cargando { pointer-events: none; opacity: .85; }
+.login-btn.cargando .login-btn-txt { visibility: hidden; }
+.login-btn.cargando::before { content: ""; position: absolute; width: 22px; height: 22px; border-radius: 50%;
+                              border: 3px solid rgba(10, 36, 18, 0.3); border-top-color: var(--text-on-green);
+                              animation: vt-gira .8s linear infinite; }
+.login-pie { margin: 24px 0 0; text-align: center; font-size: 13px; color: var(--muted); }
+.login-pie b { color: var(--gold); }
+
+/* Avisos del login: sin usuarios (dorado) y error de ingreso (coral). */
+.login-aviso { display: flex; gap: 10px; align-items: flex-start; margin: 0 0 20px; padding: 12px 14px; border-radius: 12px;
+               font-size: 14px; line-height: 1.45; color: var(--text); }
+.login-aviso i { margin-top: 3px; }
+.login-aviso.aviso { background: rgba(242, 183, 5, 0.1); border: 1px solid rgba(242, 183, 5, 0.35); }
+.login-aviso.aviso i { color: var(--gold); }
+.login-aviso.error { background: rgba(255, 107, 94, 0.1); border: 1px solid rgba(255, 107, 94, 0.4); }
+.login-aviso.error i { color: var(--coral); }
+.login-codigo { display: block; margin-top: 6px; padding: 4px 8px; border-radius: 6px; word-break: break-all;
+                font-family: 'Consolas', monospace; font-size: 12.5px; color: var(--gold); background: rgba(0, 0, 0, 0.25); }
+
+/* ----- Entradas: la tarjeta entra deslizándose y la marca aparece tras el logo.
+   Con fill "backwards": durante la espera se ven en el estado inicial (ocultas) y al
+   terminar vuelven a sus estilos normales, así el hover (subir un poco) sigue funcionando. ----- */
+.login-entra { animation: vt-entra .8s var(--ease-out) backwards; }
+.login-marca h1 { animation-delay: 4.6s; }
+.login-marca p { animation-delay: 4.8s; }
+.login-chip:nth-child(1) { animation-delay: 5s; }
+.login-chip:nth-child(2) { animation-delay: 5.1s; }
+.login-chip:nth-child(3) { animation-delay: 5.2s; }
+.login-chip:nth-child(4) { animation-delay: 5.3s; }
+.login-chip:nth-child(5) { animation-delay: 5.4s; }
+.login-tarjeta.login-entra { animation-name: login-entra-der; animation-delay: .6s; animation-duration: 1s; }
+@keyframes login-entra-der { from { opacity: 0; transform: translateX(40px) scale(.97); } to { opacity: 1; transform: none; } }
+.login-campo { animation: vt-entra .6s var(--ease-out) backwards; }
+/* El botón tiene dos animaciones: la entrada y el destello (en ::after). */
+.login-btn { animation: vt-entra .6s var(--ease-out) backwards; }
+.login-campo:nth-of-type(1) { animation-delay: 1s; }
+.login-campo:nth-of-type(2) { animation-delay: 1.15s; }
+.login-btn { animation-delay: 1.3s; }
+
+/* ----- Logo animado (SVG): la mano en V se dibuja, A-L-O-R-O saltan y
+   parpadean como neón, la V hace un chasquido con chispas, se dibuja la
+   flecha y sube el eslogan. El contorno de cada letra es una máscara
+   (letra engordada menos letra rellena): no se ven uniones internas. ----- */
+.login-logo { width: 100%; max-width: 620px; }
+.login-logo svg { display: block; width: 100%; height: auto; overflow: visible; }
+.login-logo .neon { fill: none; stroke: var(--green); stroke-width: 7; stroke-linecap: round; stroke-linejoin: round; filter: url(#logo-brillo); }
+.login-logo .glifo { font: 700 150px var(--font-display); }
+.login-logo .mascara-fuera { fill: #fff; stroke: #fff; stroke-width: 14; stroke-linejoin: round; }
+.login-logo .mascara-dentro { fill: #000; }
+.login-logo .letra { filter: url(#logo-brillo); opacity: 0; transform-box: fill-box; transform-origin: 50% 100%;
+                     animation: login-neon 1s steps(1, end) forwards, login-salta .45s cubic-bezier(.2, 1.5, .4, 1) both; }
+.login-logo .letra rect { fill: var(--green); }
+.login-logo .letra:nth-of-type(1) { animation-delay: 1.6s, 1.6s; }
+.login-logo .letra:nth-of-type(2) { animation-delay: 1.85s, 1.85s; }
+.login-logo .letra:nth-of-type(3) { animation-delay: 2.1s, 2.1s; }
+.login-logo .letra:nth-of-type(4) { animation-delay: 2.35s, 2.35s; }
+.login-logo .letra:nth-of-type(5) { animation-delay: 2.6s, 2.6s; }
+.login-logo .letras { animation: login-sacude .35s 3.8s ease-out; }
+.login-logo .eslogan { font: 800 34px "Nunito", var(--font-ui); fill: var(--gold); opacity: 0;
+                       animation: login-eslogan .7s 4.5s cubic-bezier(.2, 1.2, .4, 1) forwards; }
+.login-logo .chispa { stroke: var(--gold); stroke-width: 5; stroke-linecap: round; opacity: 0; transform-box: fill-box;
+                      transform-origin: center; animation: login-chispazo .6s 3.75s ease-out forwards; }
+.login-logo .mano { transform-box: view-box; transform-origin: 215px 245px;
+                    animation: login-parpadeo .5s 1.2s steps(2) 2, login-chasquido .55s 3.7s cubic-bezier(.3, 1.6, .5, 1) both; }
+.login-logo .trazo { stroke-dasharray: 1; stroke-dashoffset: 1; animation: login-traza 1.1s cubic-bezier(.6, .1, .3, 1) forwards; }
+.login-logo .trazo.t2 { animation-delay: .25s; }
+.login-logo .trazo.t3 { animation-delay: .45s; }
+.login-logo .trazo.t4 { animation-delay: .6s; }
+.login-logo .flecha { stroke-dasharray: 1; stroke-dashoffset: 1; animation: login-traza .8s 4.2s ease-out forwards; }
+.login-logo .punta { opacity: 0; animation: login-aparece .2s 4.9s forwards; }
+/* Brillo suave al final: con opacity (no filter) para no repintar el logo en cada cuadro. */
+.login-logo .logo-todo { animation: login-respira 2.6s 5.6s ease-in-out infinite; }
+@keyframes login-traza { to { stroke-dashoffset: 0; } }
+@keyframes login-parpadeo { 0% { opacity: .25; } 100% { opacity: 1; } }
+@keyframes login-neon { 0% { opacity: 0; } 8% { opacity: .85; } 14% { opacity: .1; } 24% { opacity: .9; } 30% { opacity: .15; }
+                        44% { opacity: 1; } 52% { opacity: .35; } 62% { opacity: 1; } 100% { opacity: 1; } }
+@keyframes login-salta { 0% { transform: translateY(40px) scale(.5); } 100% { transform: none; } }
+@keyframes login-chasquido { 0% { transform: rotate(0); } 25% { transform: rotate(-14deg) scale(1.08); }
+                             55% { transform: rotate(8deg) scale(.96); } 100% { transform: rotate(0) scale(1); } }
+@keyframes login-sacude { 0%, 100% { transform: none; } 30% { transform: translateX(5px); } 60% { transform: translateX(-3px); } }
+@keyframes login-chispazo { 0% { opacity: 0; transform: scale(.3); } 30% { opacity: 1; } 100% { opacity: 0; transform: scale(1.4); } }
+@keyframes login-eslogan { 0% { opacity: 0; transform: translateY(26px); } 100% { opacity: 1; transform: none; } }
+@keyframes login-aparece { to { opacity: 1; } }
+@keyframes login-respira { 0%, 100% { opacity: 1; } 50% { opacity: .82; } }
+
+/* ----- Celular: todo apilado y sin chips ----- */
+@media (max-width: 900px) {
+  .login-pagina { grid-template-columns: 1fr; align-content: center; gap: 28px; padding: 28px 16px; }
+  .login-tarjeta { padding: 30px 22px; }
+  .login-chips { display: none; }
+}
+
+
+/* ══════════════════════════════════════════════════════
+   MOVIMIENTO REDUCIDO: sin animaciones y todo visible desde el inicio
+   ══════════════════════════════════════════════════════ */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .login-logo .letra, .login-logo .eslogan, .login-logo .punta { opacity: 1 !important; }
+  .login-logo .trazo, .login-logo .flecha { stroke-dashoffset: 0 !important; }
+  .login-chispa, .login-logo .chispa { display: none; }
+}

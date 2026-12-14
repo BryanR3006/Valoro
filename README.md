@@ -2,7 +2,7 @@
 
 Aplicación web en **Flask + SQLite (Flask-SQLAlchemy) + APScheduler** para enviar
 **SMS (Infobip)** y **email (API esmsv.com)** a bases que salen de una consulta de
-**Google BigQuery** (proyecto `capable-arbor-209819`) o, para SMS, de un Excel.
+**Google BigQuery** (proyecto `capable-arbor-209819`) o de un Excel (SMS y email).
 Envíos inmediatos o programados (simples o recurrentes), plantillas guardadas por
 momento del cliente, listas negras, resumen de lo enviado hoy y dashboard de SMS.
 Código, logs e interfaz en español.
@@ -49,6 +49,7 @@ Llaves de `config.json`:
     "from_email": "",                     // obligatorio: remitente
     "from_alias": "",                     // opcional: nombre del remitente (por defecto "Valoro")
     "max_workers": 5,                     // opcional: contactos que se cargan a la vez (máx. 10)
+    "tamano_lote": 5000,                  // opcional: correos por lote (cada lote es una campaña; mín. 100)
     "senuelos": []                        // opcional: correos de control que reciben cada envío
                                           // [{"email": "...", "nombre": "..."}]
     // "field_mapping": {"columna": id}   // opcional: columna -> campo personalizado de la cuenta
@@ -96,7 +97,7 @@ python usuarios.py clave <usuario>
 | SMS > Programaciones SMS | `/sms/programaciones` | Mismo formulario + *Cuándo se envía* (simple: fecha y hora; recurrente: hora y fecha fin). Debajo, la lista para editar, cancelar, eliminar y reintentar. |
 | SMS > Plantillas SMS | `/config-mensajes` | Mensajes del constructor, cada uno con su **momento**. |
 | SMS > Dashboard SMS | `/dashboards` | Estados de Infobip. |
-| Email > Enviar Email | `/config-email` | Envío inmediato e historial. |
+| Email > Enviar Email | `/config-email` | Envío inmediato e historial. Base: consulta o Excel (`.xlsx` con columna `Email`/`Correo` y una por variable; botón *Plantilla* lo arma con las variables de la plantilla elegida). |
 | Email > Programaciones email | `/email/programaciones` | Mismo formulario con fecha/hora y tipo; debajo, las programaciones para editar o cancelar. |
 | Email > Plantillas email | `/email/plantillas` | Asunto + HTML guardados, cada uno con su **momento**. |
 | Administración > Usuarios | `/usuarios` | Crear usuarios, cambiar perfil o clave, activar, desactivar y eliminar (solo Admin). |
@@ -111,7 +112,7 @@ salen agrupadas por momento. En las plantillas SMS el momento es obligatorio.
 
 ## Flujo de un envío
 
-1. **Consulta** SQL (solo `SELECT`/`WITH`) o **Excel** (solo SMS).
+1. **Consulta** SQL (solo `SELECT`/`WITH`) o **Excel** (SMS y email; con Excel solo se programa un envío simple, no recurrente).
 2. **Validación en BigQuery** (*dry run*, `consulta_segura.py`); si BigQuery la rechaza, la pantalla muestra su mensaje.
 3. **Mensaje**: con el *Constructor de mensaje* (Plantillas SMS por momento del cliente) o escrito a mano, con `{{Columna}}`.
 4. **Acortador**: Infobip acorta los links de los SMS (`urlOptions.shortenUrl`).
@@ -121,6 +122,15 @@ salen agrupadas por momento. En las plantillas SMS el momento es obligatorio.
 
 Si una ejecución programada falla queda en estado **error** con el mensaje del error
 (se ve en la lista y en Inicio).
+
+**Avance de los emails**: mientras un envío de email corre (manual o programado), arriba de
+todas las páginas sale una barra con el porcentaje en décimas (avanza con cada contacto),
+el paso en que va (lote, contactos cargados) y cuánto falta. En *Enviar Email* la barra del
+envío propio va bajo el botón de enviar.
+
+**Imágenes del email**: van por enlace (`<img src="https://…">`), nunca pegadas dentro del
+HTML (base64). Una plantilla con imágenes pegadas (o de más de 500 KB) no se puede guardar,
+probar, programar ni enviar: la plataforma de email falla al crear la campaña y Gmail no las muestra.
 
 ## Listas negras
 
@@ -154,6 +164,7 @@ Si una ejecución programada falla queda en estado **error** con el mensaje del 
 | `services/sms_service.py` | Envío Infobip, variables, lista negra, duplicados, SmsLog, polling de estados. |
 | `services/sms_excel.py`, `services/sms_exclusiones.py` | Base SMS desde Excel (links fijos por Id Mensaje en `LINK_POR_ID_MENSAJE`, vacío hasta tener los de Valoro); exclusiones del equipo de SMS. |
 | `services/email_service.py`, `services/email_client.py` | Envío de email (contactos, lista, campaña), lista negra, EmailLog, plantillas. |
+| `services/email_excel.py` | Base de email desde Excel (lectura y plantilla descargable). |
 | `dashboard_sms.py`, `infobip_sync.py`, `infobip_logs.py` | Dashboard SMS y copia de los SMS de Infobip a BigQuery. |
 | `bigquery.py`, `conexion_bigquery.py`, `consulta_segura.py` | Lectura de bases en BigQuery, credenciales, validación de consultas. |
 | `listas_negras.py` | Tablas de lista negra. |

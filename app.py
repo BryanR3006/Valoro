@@ -16,6 +16,7 @@ proteger_instancia_unica(__file__)
 import json
 import os
 import re
+import threading
 from apscheduler.triggers.cron import CronTrigger
 import pytz
 COLOMBIA_TZ = pytz.timezone("America/Bogota")
@@ -283,25 +284,47 @@ def _saldo_infobip():
     return float(datos.get("balance") or 0), datos.get("currency") or "COP"
 
 
+def _saldo_email():
+    """
+    Créditos de la cuenta de email (Envíalo Simple, GET /administrator/profile):
+    {"creditos", "plan" (prepago/mensual), "cupo" y "vence" (solo plan mensual)}.
+    """
+    from services.email_client import EmailClient
+    api_key = (load_config().get("email", {}).get("api_key") or "").strip()
+    if not api_key:
+        raise ValueError("falta email.api_key en config.json")
+    suscripcion = EmailClient(api_key).suscripcion()
+    creditos = suscripcion.get("Credits")
+    return {"creditos": int(creditos) if creditos is not None else None,
+            "plan": "mensual" if suscripcion.get("Type") == "Monthly" else "prepago",
+            "cupo": suscripcion.get("Quota"), "vence": suscripcion.get("TermEnd")}
+
+
 @app.route("/api/inicio/saldo")
 def inicio_saldo():
     """
-    Saldo de Infobip y lo consumido hoy y en el mes: costo de SMS (SmsInfobip_Valoro,
-    precio × partes, como el dashboard) y emails enviados (EmailLog). La
-    plataforma de email no da el saldo por API: de email solo va lo enviado.
-    Cada parte que falle va en 'avisos' y el resto responde igual.
+    Saldo de Infobip y de la cuenta de email (créditos de Envíalo Simple) y lo
+    consumido hoy y en el mes: costo de SMS (SmsInfobip_Valoro, precio × partes,
+    como el dashboard) y emails enviados (EmailLog). Cada parte que falle va en
+    'avisos' y el resto responde igual.
     """
     from bigquery import mensaje_error_bigquery
     from infobip_sync import COSTO_SQL, TABLA as TABLA_SMS_INFOBIP
     avisos = []
     sms = {"saldo": None, "moneda": "COP", "costo_hoy": None, "costo_mes": None,
            "sms_hoy": None, "sms_mes": None, "alcanza_dias": None}
-    email = {"enviados_hoy": None, "enviados_mes": None}
+    email = {"creditos": None, "plan": None, "cupo": None, "vence": None,
+             "enviados_hoy": None, "enviados_mes": None, "alcanza_dias": None}
     try:
         sms["saldo"], sms["moneda"] = _saldo_infobip()
     except Exception as exc:
         logger_sms.warning(f"⚠️ No se pudo leer el saldo de Infobip: {exc}")
         avisos.append(f"Saldo de Infobip: {mensaje_error(exc, 'Infobip (SMS)')}")
+    try:
+        email.update(_saldo_email())
+    except Exception as exc:
+        logger_email.warning(f"⚠️ No se pudo leer el saldo de la cuenta de email: {exc}")
+        avisos.append(f"Saldo de email: {mensaje_error(exc, 'la plataforma de email')}")
 
     if _asegurar_bq():
         try:
@@ -326,11 +349,15 @@ def inicio_saldo():
             fila = list(bq_client.query(f"""
                 SELECT
                   COUNTIF(DATE(fecha_envio, 'America/Bogota') = CURRENT_DATE('America/Bogota')) AS hoy,
-                  COUNT(*) AS mes
+                  COUNT(*) AS mes,
+                  COUNT(DISTINCT DATE(fecha_envio, 'America/Bogota')) AS dias
                 FROM `{EMAIL_LOG_TABLE}`
                 WHERE fecha_envio >= TIMESTAMP(DATE_TRUNC(CURRENT_DATE('America/Bogota'), MONTH), 'America/Bogota')
             """).result())[0]
             email.update({"enviados_hoy": fila["hoy"], "enviados_mes": fila["mes"]})
+            # Días que alcanzan los créditos al envío promedio por día del mes (como el saldo de SMS).
+            if email["creditos"] is not None and fila["dias"] and fila["mes"]:
+                email["alcanza_dias"] = int(email["creditos"] / (fila["mes"] / fila["dias"]))
         except Exception as exc:
             avisos.append(f"Emails enviados: {mensaje_error_bigquery(exc)}")
     else:
@@ -378,16 +405,22 @@ def _get_sms_rows(query):
     return result["rows"], None
 
 
-# Bases SMS subidas desde Excel (issue #39): excel_id → filas, 2 horas.
+# Bases subidas desde Excel (SMS issue #39, y email): excel_id → filas, 2 horas.
 _SMS_EXCEL_CACHE = {}
+_EMAIL_EXCEL_CACHE = {}
+
+
+def _excel_del_cache(cache, excel_id):
+    """Entrada del cache de Excel (SMS o email) o None si no existe o expiró."""
+    ahora = datetime.now(COLOMBIA_TZ)
+    for clave in [k for k, v in cache.items() if v["expires"] < ahora]:
+        cache.pop(clave, None)
+    return cache.get(excel_id)
 
 
 def _sms_excel_del_cache(excel_id):
     """Entrada del cache del Excel SMS o None si no existe o expiró."""
-    ahora = datetime.now(COLOMBIA_TZ)
-    for clave in [k for k, v in _SMS_EXCEL_CACHE.items() if v["expires"] < ahora]:
-        _SMS_EXCEL_CACHE.pop(clave, None)
-    return _SMS_EXCEL_CACHE.get(excel_id)
+    return _excel_del_cache(_SMS_EXCEL_CACHE, excel_id)
 
 
 def _sms_filas_de_peticion(data):
@@ -1406,13 +1439,16 @@ def email_programaciones_pagina():
 
 # Las programaciones de email están en SQLite (database.ProgramacionEmail), como las de SMS.
 
-def _faltantes_email(data, *, con_nombre=True, con_asunto=True, con_fecha=False):
-    """Nombres de los campos obligatorios que faltan en la petición de email."""
+def _faltantes_email(data, *, con_nombre=True, con_asunto=True, con_fecha=False, con_base=True):
+    """
+    Nombres de los campos obligatorios que faltan en la petición de email.
+    con_base=False: al editar una programación de Excel (su base no se cambia).
+    """
     faltan = []
     if con_nombre and not (data.get("campana") or "").strip():
         faltan.append("nombre de la campaña")
-    if not (data.get("query") or "").strip():
-        faltan.append("consulta SQL")
+    if con_base and not ((data.get("query") or "").strip() or data.get("excel_id")):
+        faltan.append("consulta SQL (o Excel)")
     if con_asunto and not (data.get("asunto") or "").strip():
         faltan.append("asunto")
     if not (data.get("plantilla") or "").strip():
@@ -1446,21 +1482,108 @@ def _filas_con_ids_email(rows, data):
     return [poner_ids(r, id_mensaje, id_campana) for r in rows]
 
 
+# ==================== EMAIL - BASE EN EXCEL ====================
+# Como en SMS: el Excel se sube una vez (/api/email/excel), queda 2 horas en
+# _EMAIL_EXCEL_CACHE y las demás rutas lo usan con excel_id en vez de la consulta.
+
+def _email_filas_de_peticion(data):
+    """
+    Filas de la base de email según el origen elegido en pantalla: el Excel
+    subido (excel_id) o la consulta. Devuelve (filas, origen, error_response);
+    origen es la consulta o "Excel: <archivo>" (queda en la programación).
+    """
+    excel_id = str(data.get("excel_id") or "").strip()
+    if excel_id:
+        cache = _excel_del_cache(_EMAIL_EXCEL_CACHE, excel_id)
+        if not cache:
+            return None, "", (jsonify({"success": False,
+                                       "message": "El Excel no está cargado o expiró. Vuelve a subirlo."}), 400)
+        # Con consulta, BigQuery se conecta al leer la base; con Excel hace falta igual
+        # (lista negra, enviados de hoy y EmailLog).
+        if not _asegurar_bq():
+            return None, "", (jsonify({"success": False, "message":
+                                       "No se pudo conectar a BigQuery para revisar la lista negra y los enviados de hoy."}), 500)
+        return [dict(fila) for fila in cache["filas"]], f"Excel: {cache['archivo']}", None
+    query = (data.get("query") or "").strip()
+    rows, error_response = _get_sms_rows(query)
+    return rows, query, error_response
+
+
+def _texto_base_email(origen, filas):
+    """Para la actividad en vivo: 'BigQuery trajo 147 registros' o "el Excel 'base.xlsx' trae 147 registros"."""
+    if (origen or "").startswith("Excel: "):
+        return f"el Excel '{origen[len('Excel: '):]}' trae {filas} registros"
+    return f"BigQuery trajo {filas} registros"
+
+
+@app.route("/api/email/excel", methods=["POST"])
+def email_subir_excel():
+    """Sube el Excel con la base de email y lo deja 2 horas en cache, como el de SMS."""
+    from services.email_excel import leer_excel_email
+
+    archivo = request.files.get("file")
+    if not archivo or not archivo.filename:
+        return jsonify({"success": False, "message": "No se envió archivo."}), 400
+    if not archivo.filename.lower().endswith(".xlsx"):
+        return jsonify({"success": False, "message":
+                        "Debe ser un Excel .xlsx (si es .xls o .csv, ábrelo en Excel y guárdalo como .xlsx)."}), 400
+    try:
+        filas, resumen = leer_excel_email(archivo)
+    except EmailServiceError as exc:
+        logger.warning(f"⚠️ {request.method} {request.path}: {exc}")
+        return jsonify({"success": False, "message": mensaje_error(exc)}), 400
+    except Exception as exc:
+        logger_email.exception("❌ Error leyendo el Excel de email")
+        return jsonify({"success": False, "message": mensaje_error(exc)}), 500
+
+    excel_id = str(uuid4())
+    _EMAIL_EXCEL_CACHE[excel_id] = {
+        "filas": filas,
+        "archivo": archivo.filename,
+        "expires": datetime.now(COLOMBIA_TZ) + timedelta(hours=2),
+    }
+    logger_email.info(f"📄 Excel de email '{archivo.filename}': {resumen['total_filas']} filas, columna de correo "
+                      f"'{resumen['columna_email']}', {resumen['sin_email']} sin correo")
+    return jsonify({"success": True, "excel_id": excel_id, "archivo": archivo.filename, **resumen})
+
+
+@app.route("/api/email/excel/plantilla", methods=["GET"])
+def email_plantilla_excel():
+    """Excel vacío con la columna Email y una por variable (?variable=Nombre&variable=Valor a pagar)."""
+    from services.email_excel import plantilla_excel_email
+
+    return send_file(io.BytesIO(plantilla_excel_email(request.args.getlist("variable"))), as_attachment=True,
+                     download_name="plantilla_base_email.xlsx",
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
 # ==================== EMAIL - PREVIEW ====================
+
+def _error_contenido_email(plantilla):
+    """
+    Respuesta 400 si la plantilla no se puede enviar (imágenes pegadas en base64
+    o demasiado pesada, problema_contenido_email), o None.
+    """
+    from services.email_service import problema_contenido_email
+    problema = problema_contenido_email(plantilla)
+    return (jsonify({"success": False, "message": problema}), 400) if problema else None
+
 
 @app.route("/api/email/preview", methods=["POST"])
 def email_preview():
     data = request.get_json(silent=True) or {}
-    query = (data.get("query") or "").strip()
     plantilla = (data.get("plantilla") or "").strip()
     asunto = (data.get("asunto") or "").strip()
 
     faltan = _faltantes_email(data, con_nombre=False, con_asunto=False)
     if faltan:
         return _respuesta_faltantes(faltan)
+    error_contenido = _error_contenido_email(plantilla)
+    if error_contenido:
+        return error_contenido
 
     try:
-        rows, error_response = _get_sms_rows(query)
+        rows, _, error_response = _email_filas_de_peticion(data)
         if error_response:
             return error_response
         rows = _filas_con_ids_email(rows, data)
@@ -1506,15 +1629,18 @@ def _variables_sin_campo_email(plantilla, asunto):
 def email_validar():
     try:
         data = request.get_json(silent=True) or {}
-        query = (data.get("query") or "").strip()
         plantilla = (data.get("plantilla") or "").strip()
         asunto = (data.get("asunto") or "").strip()
         confirmar_reenvio = data.get("confirmar_reenvio", False)
 
-        if not query:
-            return _respuesta_faltantes(["consulta SQL"])
+        if not ((data.get("query") or "").strip() or data.get("excel_id")):
+            return _respuesta_faltantes(["consulta SQL (o Excel)"])
+        # Antes de leer la base: con imágenes pegadas no se puede enviar.
+        error_contenido = _error_contenido_email(plantilla)
+        if error_contenido:
+            return error_contenido
 
-        rows, error_response = _get_sms_rows(query)
+        rows, _, error_response = _email_filas_de_peticion(data)
         if error_response:
             return error_response
         rows = _filas_con_ids_email(rows, data)
@@ -1549,12 +1675,92 @@ def email_validar():
 
 # ==================== EMAIL - ENVIAR ====================
 
-def _progreso_email(campana):
-    """Avance de la carga de contactos en la actividad en vivo del inicio (cada 100)."""
-    def progreso(hechos, total, con_error):
-        log_activity(f"📧 Email '{campana}': {hechos}/{total} contactos cargados en la plataforma de email"
-                     + (f", {con_error} con error" if con_error else ""))
+# Envíos de email en curso, manuales (/config-email, corren en segundo plano: uno
+# grande tarda, 27.000 correos son unos 40 minutos, y una petición abierta tanto
+# tiempo se puede cortar) y programados: las páginas consultan su avance para la
+# barra de porcentaje (static/js/avance_email.js, arriba de todas las páginas).
+# Solo en memoria: al reiniciar la app se olvidan (el envío en curso también se corta).
+_EMAIL_ENVIOS = {}
+_EMAIL_ENVIOS_LOCK = threading.Lock()
+EMAIL_ENVIOS_HORAS = 6  # los terminados hace más de esto se olvidan
+
+
+def _nuevo_envio_email(campana, usuario, registros, origen="manual"):
+    """Registra un envío que empieza (origen manual o programacion) y devuelve su id."""
+    envio_id = uuid4().hex
+    ahora = datetime.now(COLOMBIA_TZ)
+    with _EMAIL_ENVIOS_LOCK:
+        for viejo in [k for k, e in _EMAIL_ENVIOS.items()
+                      if e["fin"] and ahora - e["fin"] > timedelta(hours=EMAIL_ENVIOS_HORAS)]:
+            del _EMAIL_ENVIOS[viejo]
+        _EMAIL_ENVIOS[envio_id] = {
+            "id": envio_id, "campana": campana, "usuario": usuario, "registros": registros, "origen": origen,
+            "estado": "enviando", "porcentaje": 0, "lote": 0, "lotes": 0, "enviados": 0,
+            "texto": "Revisando lista negra y enviados de hoy…", "inicio": ahora, "fin": None,
+            "message": "", "resultado": None,
+        }
+    return envio_id
+
+
+def _actualizar_envio_email(envio_id, **campos):
+    with _EMAIL_ENVIOS_LOCK:
+        if envio_id in _EMAIL_ENVIOS:
+            _EMAIL_ENVIOS[envio_id].update(campos)
+
+
+def _envio_email_dict(envio):
+    """Copia para JSON (fechas en texto). segundos: lo que lleva (o lo que tardó), para calcular cuánto falta."""
+    hasta = envio["fin"] or datetime.now(COLOMBIA_TZ)
+    return {**envio, "inicio": envio["inicio"].isoformat(timespec="seconds"),
+            "fin": envio["fin"].isoformat(timespec="seconds") if envio["fin"] else None,
+            "segundos": int((hasta - envio["inicio"]).total_seconds())}
+
+
+def _envio_email_terminado(envio_id, resultado, mensaje):
+    """Deja el envío de la barra en enviado (o parcial, si algún lote no salió) con su resultado."""
+    _actualizar_envio_email(
+        envio_id, estado="parcial" if resultado.get("lotes_fallidos") else "enviado", porcentaje=100,
+        enviados=resultado["enviados"], message=mensaje, resultado=resultado,
+        texto=f"Listo: {resultado['enviados']:,} emails enviados".replace(",", "."), fin=datetime.now(COLOMBIA_TZ))
+
+
+def _envio_email_no_salio(envio_id, mensaje, estado="error"):
+    """Deja el envío de la barra en error (o sin_datos) con el motivo."""
+    _actualizar_envio_email(envio_id, estado=estado, message=mensaje, fin=datetime.now(COLOMBIA_TZ),
+                            texto=mensaje if estado == "sin_datos" else f"No se envió: {mensaje}")
+
+
+def _progreso_email(campana, envio_id=None):
+    """
+    Avance del envío (lo da enviar_campana_email con cada contacto): en la barra
+    de avance (envio_id) y en la actividad en vivo, una línea por paso o lote y
+    cada 10 % mientras se cargan contactos.
+    """
+    ultima = {"clave": None}
+
+    def progreso(avance):
+        if envio_id:
+            _actualizar_envio_email(envio_id, **{k: avance[k] for k in ("porcentaje", "texto", "lote", "lotes",
+                                                                       "enviados", "etapa") if k in avance})
+        etapa = avance.get("etapa")
+        porcentaje = int(avance.get("porcentaje") or 0)
+        clave = (etapa, avance.get("lote"), porcentaje // 10 if etapa == "contactos" else None)
+        if clave == ultima["clave"]:
+            return
+        ultima["clave"] = clave
+        if etapa == "lote_fallido":
+            log_activity(f"⚠️ Email '{campana}': {avance['texto']}", "WARNING")
+        else:
+            log_activity(f"📧 Email '{campana}': {avance['texto']} ({porcentaje} %)")
     return progreso
+
+
+def _texto_campanas_email(resultado):
+    """'campaña 49 (Sending)' o, por lotes, '6 campañas (350, 351, 352, 353, 354, 355)'."""
+    campanas = resultado.get("campanas") or []
+    if len(campanas) <= 1:
+        return f"campaña {resultado['campana_id']} ({resultado['estado_campana']})"
+    return f"{len(campanas)} campañas ({', '.join(str(c['campana_id']) for c in campanas)})"
 
 
 def _resumen_envio_email(filas, resultado):
@@ -1566,22 +1772,70 @@ def _resumen_envio_email(filas, resultado):
     texto = f"{resultado['enviados']} enviados" + (f" de {filas} registros" if filas is not None else "")
     if partes:
         texto += f" · {sum(n for n, _ in partes)} excluidos (" + ", ".join(f"{n} {t}" for n, t in partes) + ")"
-    return texto + f" · campaña {resultado['campana_id']} ({resultado['estado_campana']})"
+    return texto + " · " + _texto_campanas_email(resultado)
+
+
+def _aviso_lotes_email(resultado):
+    """Texto cuando algunos lotes no salieron (el envío salió solo en parte), o ''."""
+    fallidos = resultado.get("lotes_fallidos") or []
+    if not fallidos:
+        return ""
+    numeros = ", ".join(str(f["lote"]) for f in fallidos)
+    return (f"No salieron {len(fallidos)} de {resultado.get('lotes')} lotes (lote {numeros}: "
+            f"{resultado.get('no_enviados', 0)} correos). {fallidos[0]['error']} Vuelve a enviar y saldrá solo "
+            "a los que faltan (los que ya recibieron hoy se excluyen solos).")
 
 
 def _aviso_fallidos_email(resultado):
-    """Texto para el resultado cuando algunos contactos no se pudieron cargar (no les llegó)."""
-    if not resultado.get("fallidos"):
-        return ""
-    return (f". {resultado['fallidos']} no se pudieron cargar en la plataforma de email y no les llegó: "
-            "vuelve a enviar y saldrá solo a ellos (los que ya recibieron hoy se excluyen solos).")
+    """Texto para el resultado cuando algunos correos no salieron (contactos o lotes), o ''."""
+    partes = []
+    if resultado.get("fallidos"):
+        partes.append(f"{resultado['fallidos']} no se pudieron cargar en la plataforma de email y no les llegó: "
+                      "vuelve a enviar y saldrá solo a ellos (los que ya recibieron hoy se excluyen solos).")
+    if resultado.get("lotes_fallidos"):
+        partes.append(_aviso_lotes_email(resultado))
+    return ". " + " ".join(partes) if partes else ""
+
+
+def _enviar_email_en_segundo_plano(envio_id, rows, origen, plantilla, asunto, campana, campana_nombre,
+                                   usuario, reply_email, confirmar_reenvio, id_mensaje, id_campana, plantilla_id):
+    """El envío de /api/email/enviar, en su propio hilo: deja el avance y el resultado en _EMAIL_ENVIOS."""
+    nombre = f"Email '{campana_nombre}' (envío de {usuario or 'sin usuario'})"
+    with app.app_context():
+        try:
+            log_activity(f"📋 {nombre}: {_texto_base_email(origen, len(rows))} · revisando lista negra y "
+                         f"enviados de hoy, cargando contactos…")
+            resultado = enviar_campana_email(
+                bq_client, rows, plantilla, asunto, campana, usuario, reply_email, confirmar_reenvio,
+                load_config().get("email", {}), progreso=_progreso_email(campana_nombre, envio_id),
+                id_mensaje=id_mensaje, id_campana=id_campana,
+            )
+            _registrar_uso_plantilla_email(_plantilla_email_del_envio({"plantilla_id": plantilla_id}))
+            log_gui_action("Envio Email", campana_id=resultado["campana_id"], enviados=resultado["enviados"])
+            con_avisos = bool(resultado.get("fallidos") or resultado.get("lotes_fallidos"))
+            mensaje = (f"{resultado['enviados']} emails enviados ({_texto_campanas_email(resultado)} "
+                       f"en la plataforma de email)") + _aviso_fallidos_email(resultado)
+            log_activity(f"{'⚠️' if con_avisos else '✅'} {nombre}: {_resumen_envio_email(len(rows), resultado)}"
+                         + (_aviso_fallidos_email(resultado) or "."), "WARNING" if con_avisos else "INFO")
+            _envio_email_terminado(envio_id, resultado, mensaje)
+        except Exception as exc:
+            if isinstance(exc, (EmailServiceError, EmailClientError)):
+                logger_email.error(f"❌ Envío de email '{campana_nombre}' rechazado: {exc}")
+            else:
+                logger_email.exception(f"❌ Error enviando los emails de la campaña '{campana_nombre}'")
+            mensaje = mensaje_error(exc, "la plataforma de email")
+            log_activity(f"❌ Email '{campana_nombre}': NO SE ENVIÓ. {mensaje}", "ERROR")
+            _envio_email_no_salio(envio_id, mensaje)
 
 
 @app.route("/api/email/enviar", methods=["POST"])
 def email_send():
-    """Envía emails ya (la lógica vive en services.email_service.enviar_campana_email)."""
+    """
+    Envía emails ya (la lógica vive en services.email_service.enviar_campana_email).
+    Revisa los datos y lee la base aquí; el envío corre en segundo plano y la
+    respuesta trae envio_id: el avance y el resultado salen de /api/email/envios/<envio_id>.
+    """
     data = request.get_json(silent=True) or {}
-    query = (data.get("query") or "").strip()
     plantilla = (data.get("plantilla") or "").strip()
     asunto = (data.get("asunto") or "").strip()
     campana_nombre = (data.get("campana") or "").strip()
@@ -1597,29 +1851,26 @@ def email_send():
     if aviso_horario:
         log_activity(f"⚠️ Email '{campana_nombre}': NO SE ENVIÓ. {aviso_horario}", "WARNING")
         return jsonify({"success": False, "message": aviso_horario}), 400
+    error_contenido = _error_contenido_email(plantilla)
+    if error_contenido:
+        return error_contenido
 
     try:
-        rows, error_response = _get_sms_rows(query)
+        rows, origen, error_response = _email_filas_de_peticion(data)
         if error_response:
             return error_response
         plantilla_guardada = _plantilla_email_del_envio(data)
-        nombre = f"Email '{campana_nombre}' (envío de {usuario or 'sin usuario'})"
-        log_activity(f"📋 {nombre}: BigQuery trajo {len(rows)} registros · revisando lista negra y "
-                     f"enviados de hoy, cargando contactos…")
         id_mensaje, id_campana = _ids_email(data)
-        resultado = enviar_campana_email(
-            bq_client, rows, plantilla, asunto, _campana_con_plantilla(campana_nombre, plantilla_guardada),
-            usuario, reply_email, confirmar_reenvio, load_config().get("email", {}),
-            progreso=_progreso_email(campana_nombre), id_mensaje=id_mensaje, id_campana=id_campana,
-        )
-        _registrar_uso_plantilla_email(plantilla_guardada)
-        log_gui_action("Envio Email", campana_id=resultado["campana_id"], enviados=resultado["enviados"])
-        mensaje = (f"{resultado['enviados']} emails enviados (campaña {resultado['campana_id']}: "
-                   f"{resultado['estado_campana']} en la plataforma de email)") + _aviso_fallidos_email(resultado)
-        log_activity(f"{'⚠️' if resultado.get('fallidos') else '✅'} {nombre}: "
-                     f"{_resumen_envio_email(len(rows), resultado)}" + (_aviso_fallidos_email(resultado) or "."),
-                     "WARNING" if resultado.get("fallidos") else "INFO")
-        return jsonify({"success": True, **resultado, "message": mensaje})
+        envio_id = _nuevo_envio_email(campana_nombre, usuario, len(rows))
+        threading.Thread(
+            target=_enviar_email_en_segundo_plano, name=f"email-{envio_id[:8]}", daemon=True,
+            args=(envio_id, rows, origen, plantilla, asunto,
+                  _campana_con_plantilla(campana_nombre, plantilla_guardada), campana_nombre, usuario,
+                  reply_email, confirmar_reenvio, id_mensaje, id_campana,
+                  plantilla_guardada.id if plantilla_guardada else None),
+        ).start()
+        return jsonify({"success": True, "envio_id": envio_id, "registros": len(rows),
+                        "message": f"Envío iniciado: {len(rows)} registros."}), 202
     except (EmailServiceError, EmailClientError) as exc:
         logger_email.error(f"❌ Envío de email '{campana_nombre}' rechazado: {exc}")
         log_activity(f"❌ Email '{campana_nombre}': NO SE ENVIÓ. {mensaje_error(exc, 'la plataforma de email')}",
@@ -1630,6 +1881,32 @@ def email_send():
         log_activity(f"❌ Email '{campana_nombre}': NO SE ENVIÓ. {mensaje_error(exc, 'la plataforma de email')}",
                      "ERROR")
         return jsonify({"success": False, "message": mensaje_error(exc)}), 500
+
+
+@app.route("/api/email/envios/<envio_id>")
+def email_envio_avance(envio_id):
+    """Avance de un envío de /api/email/enviar: estado (enviando/enviado/parcial/error), porcentaje, texto y resultado."""
+    with _EMAIL_ENVIOS_LOCK:
+        envio = _EMAIL_ENVIOS.get(envio_id)
+        datos = _envio_email_dict(envio) if envio else None
+    if not datos:
+        return jsonify({"success": False, "message": "Ese envío no existe o ya se olvidó (la app se reinició)."}), 404
+    return jsonify({"success": True, **datos})
+
+
+@app.route("/api/email/envios")
+def email_envios_en_curso():
+    """
+    Envíos de email (manuales y programados) que siguen corriendo: la barra de
+    avance de arriba de las páginas, y /config-email retoma la suya al volver a
+    abrirla. ?recientes=N: también los que terminaron hace menos de N minutos.
+    """
+    recientes = max(0, min(request.args.get("recientes", default=0, type=int) or 0, 24 * 60))
+    desde = datetime.now(COLOMBIA_TZ) - timedelta(minutes=recientes)
+    with _EMAIL_ENVIOS_LOCK:
+        items = [_envio_email_dict(e) for e in _EMAIL_ENVIOS.values()
+                 if e["estado"] == "enviando" or (recientes and e["fin"] and e["fin"] >= desde)]
+    return jsonify({"success": True, "items": sorted(items, key=lambda e: e["inicio"])})
 
 # ==================== EMAIL - HISTORIAL ====================
 
@@ -1686,7 +1963,6 @@ def email_schedule():
     los días a hora_inicio, o cada intervalo_minutos hasta hora_fin, hasta fecha_fin).
     """
     data = request.get_json(silent=True) or {}
-    query = (data.get("query") or "").strip()
     plantilla = (data.get("plantilla") or "").strip()
     asunto = (data.get("asunto") or "").strip()
     campana_nombre = (data.get("campana") or "").strip()
@@ -1700,11 +1976,20 @@ def email_schedule():
     horario, error_horario = _leer_horario_email(data)
     if error_horario:
         return jsonify({"success": False, "message": error_horario}), 400
+    if data.get("excel_id") and horario["tipo"] == "recurrente":
+        # La base de un Excel no cambia: repetirla cada día enviaría lo mismo (igual que SMS).
+        return jsonify({"success": False, "message": "Con Excel solo se puede programar un envío (no recurrente). "
+                                                     "Para recurrentes use una consulta."}), 400
+    error_contenido = _error_contenido_email(plantilla)
+    if error_contenido:
+        return error_contenido
 
     try:
-        rows, error_response = _get_sms_rows(query)
+        rows, origen, error_response = _email_filas_de_peticion(data)
         if error_response:
             return error_response
+        # Con Excel las filas se guardan en la programación tal como vienen (los IDs se ponen al enviar).
+        filas_excel = json.dumps(rows, ensure_ascii=False) if data.get("excel_id") else None
         rows = _filas_con_ids_email(rows, data)
 
         from services.email_service import validar_variables_plantilla
@@ -1723,7 +2008,7 @@ def email_schedule():
         id_mensaje, id_campana = _ids_email(data)
         from database import ProgramacionEmail
         prog = ProgramacionEmail(
-            id=str(uuid4()), consulta_sql=query, plantilla=plantilla, asunto=asunto,
+            id=str(uuid4()), consulta_sql=origen, filas_excel=filas_excel, plantilla=plantilla, asunto=asunto,
             campana=_campana_con_plantilla(campana_nombre, plantilla_guardada) or "",
             usuario=usuario, reply_email=reply_email, estado="pendiente",
             id_mensaje=id_mensaje or None, id_campana=id_campana or None, **horario,
@@ -1910,6 +2195,7 @@ def execute_email_schedule(schedule_id: str):
         # Consola y Actividad en vivo: una línea clara por paso (el detalle va a logs/email.log).
         nombre = f"Email '{campana or schedule_id}'"
         etiqueta = f"{nombre} · {'turno' if recurrente else 'programado'} {turno:%H:%M}"
+        envio_id = None  # su barra de avance (arriba de las páginas), una vez leída la base
         try:
             # Reservarla: si ya se tomó (o se canceló/eliminó), no se envía dos veces.
             if _email_programacion_estado(schedule_id, "enviando", solo_si="pendiente") != 1:
@@ -1925,34 +2211,50 @@ def execute_email_schedule(schedule_id: str):
             aviso_horario = _fuera_de_horario(margen_min=MARGEN_FIN_ENVIO_MIN)
             if aviso_horario:
                 raise marcar_claro(EmailServiceError(aviso_horario))
+            # BigQuery hace falta también con Excel: lista negra, enviados de hoy y EmailLog.
             if not _asegurar_bq():
-                raise EmailServiceError("No se pudo conectar a BigQuery para leer la base de la consulta.")
-            logger_email.info(f"   🔎 '{campana}': corriendo la consulta en BigQuery…")
-            log_activity(f"⏰ {etiqueta}: consultando BigQuery…")
-            fetched = fetch_sms_query_rows(bq_client, prog.consulta_sql)
-            if not fetched.get("success"):
-                raise EmailServiceError(f"La consulta falló: {fetched.get('message', 'error en la consulta')}")
-            filas = len(fetched["rows"])
-            logger_email.info(f"   📋 '{campana}': la consulta trajo {filas} registro(s)")
+                raise EmailServiceError("No se pudo conectar a BigQuery para leer la base de la consulta."
+                                        if not prog.filas_excel else
+                                        "No se pudo conectar a BigQuery para revisar la lista negra y los enviados de hoy.")
+            if prog.filas_excel:
+                base = json.loads(prog.filas_excel)
+                logger_email.info(f"   📄 '{campana}': base de Excel ({prog.consulta_sql}), {len(base)} registro(s)")
+            else:
+                logger_email.info(f"   🔎 '{campana}': corriendo la consulta en BigQuery…")
+                log_activity(f"⏰ {etiqueta}: consultando BigQuery…")
+                fetched = fetch_sms_query_rows(bq_client, prog.consulta_sql)
+                if not fetched.get("success"):
+                    raise EmailServiceError(f"La consulta falló: {fetched.get('message', 'error en la consulta')}")
+                base = fetched["rows"]
+                logger_email.info(f"   📋 '{campana}': la consulta trajo {len(base)} registro(s)")
+            filas = len(base)
             if filas:
-                log_activity(f"📋 {nombre}: BigQuery trajo {filas} registros · revisando lista negra y "
+                log_activity(f"📋 {nombre}: {_texto_base_email(prog.consulta_sql, filas)} · revisando lista negra y "
                              f"enviados de hoy, cargando contactos…")
+                envio_id = _nuevo_envio_email(campana or schedule_id, prog.usuario or "sistema", filas,
+                                              origen="programacion")
             try:
                 resultado = enviar_campana_email(
-                    bq_client, fetched["rows"], prog.plantilla, prog.asunto or "",
+                    bq_client, base, prog.plantilla, prog.asunto or "",
                     prog.campana or "", prog.usuario or "sistema", prog.reply_email or "",
-                    False, load_config().get("email", {}), progreso=_progreso_email(campana),
+                    False, load_config().get("email", {}), progreso=_progreso_email(campana, envio_id),
                     id_mensaje=prog.id_mensaje or "", id_campana=prog.id_campana or "",
                 )
             except SinDestinatariosEmail as exc:
                 # Sin datos no es una falla: queda con 0 enviados y la recurrente sigue.
                 resultado = {"enviados": 0, "sin_datos": str(exc)}
+            # Por lotes, si algunos no salieron el envío salió solo en parte: queda el
+            # aviso y la simple queda en error para poder "Reintentar" (sale solo a los
+            # que faltan: los que ya recibieron hoy se excluyen solos).
+            aviso_lotes = _aviso_lotes_email(resultado)
             prog.ultimo_enviados = resultado["enviados"]
             prog.fecha_ejecucion = _ahora_colombia()
-            prog.estado = "pendiente" if recurrente else "enviado"
-            prog.ultimo_error = None
+            prog.estado = "pendiente" if recurrente else ("error" if aviso_lotes else "enviado")
+            prog.ultimo_error = (f"Salieron {resultado['enviados']} correos. {aviso_lotes}"[:1000]
+                                 if aviso_lotes else None)
             db.session.commit()
             if resultado.get("sin_datos"):
+                _envio_email_no_salio(envio_id, resultado["sin_datos"], estado="sin_datos")
                 registrar_ejecucion("email", schedule_id, campana, turno, "sin_datos", filas=filas, enviados=0,
                                     mensaje=resultado["sin_datos"])
                 logger_email.warning(f"   ⚠️ Email programado '{campana or schedule_id}': NO SE ENVIÓ. "
@@ -1963,19 +2265,26 @@ def execute_email_schedule(schedule_id: str):
                     f"   ✅ '{campana}': ENVIADO. Consulta {filas} · enviados {resultado['enviados']} · "
                     f"fallidos {resultado.get('fallidos', 0)} · lista negra {resultado['blacklist_excluidos']} · "
                     f"duplicados de hoy {resultado['duplicados_excluidos']} · inválidos {resultado.get('invalidos', 0)} · "
-                    f"campaña {resultado['campana_id']} ({resultado['estado_campana']})")
+                    f"{_texto_campanas_email(resultado)}" + (f" · {aviso_lotes}" if aviso_lotes else ""))
                 registrar_ejecucion("email", schedule_id, campana, turno, "enviado", filas=filas,
                                     enviados=resultado["enviados"],
                                     excluidos=resultado["blacklist_excluidos"] + resultado["duplicados_excluidos"],
-                                    mensaje=f"Campaña {resultado['campana_id']}: {resultado['estado_campana']}")
-                log_activity(f"{'⚠️' if resultado.get('fallidos') else '✅'} {etiqueta}: "
+                                    mensaje=(_texto_campanas_email(resultado)[:1].upper()
+                                             + _texto_campanas_email(resultado)[1:]
+                                             + (f". {aviso_lotes}" if aviso_lotes else "")))
+                con_avisos = bool(resultado.get("fallidos") or aviso_lotes)
+                log_activity(f"{'⚠️' if con_avisos else '✅'} {etiqueta}: "
                              f"{_resumen_envio_email(filas, resultado)}" + (_aviso_fallidos_email(resultado) or "."),
-                             "WARNING" if resultado.get("fallidos") else "INFO")
+                             "WARNING" if con_avisos else "INFO")
+                _envio_email_terminado(envio_id, resultado,
+                                       f"{resultado['enviados']} emails enviados ({_texto_campanas_email(resultado)} "
+                                       f"en la plataforma de email)" + _aviso_fallidos_email(resultado))
         except Exception as exc:
             db.session.rollback()
             logger_email.exception(f"   ❌ '{campana}': NO SE ENVIÓ por un error ({type(exc).__name__}): {exc} "
                                    f"[programación {schedule_id}, consulta: {filas if filas is not None else 'sin leer'} registro(s)]")
             mensaje = mensaje_error(exc, "la plataforma de email")
+            _envio_email_no_salio(envio_id, mensaje)
             try:
                 if recurrente:
                     # La recurrente sigue: este turno queda con error y el próximo sale normal.
@@ -2064,35 +2373,50 @@ def email_editar_programacion(schedule_id):
     from database import ProgramacionEmail
     from consulta_segura import ConsultaNoPermitida, verificar_consulta_lectura
     from bigquery import mensaje_error_bigquery
+    from services.email_service import validar_variables_plantilla
 
     data = request.get_json(silent=True) or {}
-    faltan = _faltantes_email(data, con_fecha=True)
+    prog = db.session.get(ProgramacionEmail, schedule_id)
+    if not prog:
+        return jsonify({"success": False, "message": "La programación no existe."}), 404
+    # Con Excel la base va guardada en la programación: no se cambia aquí y solo puede ser simple.
+    es_excel = bool(prog.filas_excel)
+    faltan = _faltantes_email(data, con_fecha=True, con_base=not es_excel)
     if faltan:
         return _respuesta_faltantes(faltan)
     horario, error_horario = _leer_horario_email(data)
     if error_horario:
         return jsonify({"success": False, "message": error_horario}), 400
-
-    prog = db.session.get(ProgramacionEmail, schedule_id)
-    if not prog:
-        return jsonify({"success": False, "message": "La programación no existe."}), 404
+    if es_excel and horario["tipo"] == "recurrente":
+        return jsonify({"success": False, "message": "La base de esta programación es un Excel: solo puede ser simple (una vez)."}), 400
     if prog.estado in ("enviando", "enviado"):
         return jsonify({"success": False, "message": "Ya se envió (o se está enviando): no se puede editar."}), 409
+    error_contenido = _error_contenido_email(data["plantilla"].strip())
+    if error_contenido:
+        return error_contenido
 
-    # La consulta se sigue leyendo de BigQuery al enviar: se revisa que sea válida.
-    if not _asegurar_bq():
-        return jsonify({"success": False, "message": "No se pudo conectar a BigQuery para revisar la consulta."}), 500
-    try:
-        verificar_consulta_lectura(bq_client, data["query"])
-    except ConsultaNoPermitida as exc:
-        logger.warning(f"⚠️ {request.method} {request.path}: {exc}")
-        return jsonify({"success": False, "message": mensaje_error(exc)}), 400
-    except Exception as exc:
-        return jsonify({"success": False, "message": mensaje_error_bigquery(exc)}), 400
+    if es_excel:
+        # La plantilla puede haber cambiado: sus variables deben estar en las columnas del Excel.
+        validacion = validar_variables_plantilla(_filas_con_ids_email(json.loads(prog.filas_excel), data),
+                                                 data["plantilla"].strip(), data["asunto"].strip())
+        if not validacion["valido"]:
+            return jsonify({"success": False, "message": validacion["error"], "validacion": validacion}), 400
+    else:
+        # La consulta se sigue leyendo de BigQuery al enviar: se revisa que sea válida.
+        if not _asegurar_bq():
+            return jsonify({"success": False, "message": "No se pudo conectar a BigQuery para revisar la consulta."}), 500
+        try:
+            verificar_consulta_lectura(bq_client, data["query"])
+        except ConsultaNoPermitida as exc:
+            logger.warning(f"⚠️ {request.method} {request.path}: {exc}")
+            return jsonify({"success": False, "message": mensaje_error(exc)}), 400
+        except Exception as exc:
+            return jsonify({"success": False, "message": mensaje_error_bigquery(exc)}), 400
 
     try:
         prog.campana = data["campana"].strip()
-        prog.consulta_sql = data["query"].strip()
+        if not es_excel:
+            prog.consulta_sql = data["query"].strip()
         prog.asunto = data["asunto"].strip()
         prog.plantilla = data["plantilla"].strip()
         prog.reply_email = (data.get("reply_email") or "").strip()
@@ -2169,6 +2493,11 @@ def email_reejecutar_programacion(schedule_id):
         return jsonify({"success": False, "message": "La programación no existe."}), 404
     if prog.estado not in ("error", "cancelado"):
         return jsonify({"success": False, "message": "Solo se reintenta una programación con error o cancelada."}), 409
+    from services.email_service import problema_contenido_email
+    problema = problema_contenido_email(prog.plantilla)
+    if problema:
+        # Reintentarla fallaría igual: primero hay que editar la plantilla.
+        return jsonify({"success": False, "message": f"{problema} Edita la programación con la plantilla corregida."}), 400
     try:
         prog.estado = "pendiente"
         prog.ultimo_error = None
@@ -3220,4 +3549,4 @@ if __name__ == "__main__":
     # Puerto configurable con la variable de entorno PORT (por defecto 5000),
     # para poder correr una copia de prueba sin chocar con la aplicación real.
     app.run(debug=False, use_reloader=False, host="0.0.0.0",
-            port=int(os.environ.get("PORT", "5000")))
+            port=int(os.environ.get("PORT", "3000")))

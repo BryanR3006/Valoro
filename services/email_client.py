@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 import requests
 from uuid import uuid4
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import ConnectTimeoutError
 from urllib3.util.retry import Retry
 
 from datos_personales import enmascarar_email
@@ -21,6 +22,11 @@ BASE_URL = "https://api.esmsv.com/v1"
 # La API a veces tarda más de 30 s en crear o enviar una campaña: con menos
 # espera la campaña quedaba creada en borrador y nunca salía.
 TIMEOUT_CAMPANA = 120
+# campaign/send no se repite nunca (duplicaría), así que se espera su respuesta
+# todo lo que haga falta. El 01/12/2026 respondía en 20 s; el 02/12/2026 tardaba
+# unos 3 minutos con lotes de 4.500 correos: la app dejaba de esperar a los 120 s
+# y las 4 campañas (364-367) quedaron en Paused en la plataforma, sin salir.
+TIMEOUT_ENVIO_CAMPANA = 600
 # A veces la API no acepta la conexión y Windows tarda 21 s en rendirse: con 6 s
 # y reintentos un corte cuesta unos segundos y el contacto no se pierde. Solo se
 # reintenta al conectar (la petición no salió: no se duplica nada).
@@ -41,8 +47,18 @@ ESPERAS_LECTURA = (2, 5)  # segundos antes del 2.º y del 3.er intento
 # carga tardó unos 5 s. Una conexión quieta más de 3 s no se reusa: se abre otra.
 CONEXION_QUIETA_MAXIMA = 3
 # contacts/suscribe solo agrega contactos a la lista (no envía nada): si la
-# conexión se corta se repite con otra conexión.
-INTENTOS_SUSCRIBIR = 3
+# conexión se corta o tarda se repite con otra conexión, esperando cada vez más.
+# El 01/12/2026 (primer envío grande: 27.000 correos) la API cortó la conexión
+# (ConnectionResetError 10054) en los 3 intentos de un bloque, con 2 s entre
+# ellos, y el envío completo se canceló: con más espera la API alcanza a reponerse.
+INTENTOS_SUSCRIBIR = 5
+ESPERAS_SUSCRIBIR = (2, 5, 15, 30)
+# contacts/create y contacts/edit también se repiten si la conexión se corta o
+# tarda: editar deja los mismos datos, y crear un contacto que sí quedó creado
+# responde "ya existe" (el servicio lo busca y lo actualiza). No duplican nada.
+# Ese mismo día 848 contactos se perdieron por cortes de conexión sin repetirse.
+INTENTOS_CONTACTO = 3
+ESPERAS_CONTACTO = (3, 10)
 
 # Campos personalizados: casi nunca cambian. Se guardan los últimos leídos (en
 # memoria y en disco, por cuenta) para seguir enviando si la API no los entrega.
@@ -91,6 +107,28 @@ ERRORES_API = {
         "email. Use un remitente de un dominio verificado en la cuenta (por ejemplo comercial@valoro.com.co) "
         "o verifique el dominio en la plataforma."),
     "errorMsg_campaignNotFound": "La campaña no existe en la cuenta de email configurada (revise email.api_key).",
+    # Errores de campaign/send y campaign/checkstatus según la documentación de la API
+    # (https://www.envialosimple.com/en-us/api). La falta de créditos no tiene código:
+    # la plataforma deja la campaña en Paused (ver email_service.error_sin_creditos).
+    "errorMsg_campaignPaused": "La campaña está pausada en la plataforma de email.",
+    "errorMsg_campaignStopped": "La campaña está detenida en la plataforma de email.",
+    "errorMsg_campaignSending": "La campaña ya se está enviando o está programada.",
+    "errorMsg_campaignPendingForApproval": "La campaña está pendiente de aprobación en la plataforma de email.",
+    "errorMsg_campaignCompleted": "La campaña ya se envió.",
+    "errorMsg_campaignIntegrityFail-subject": "La campaña no tiene asunto.",
+    "errorMsg_campaignIntegrityFail-replyTo": "La campaña no tiene correo de respuesta (reply-to).",
+    # fromToName antes que fromTo: el código de uno contiene al otro.
+    "errorMsg_campaignIntegrityFail-fromToName": "La campaña no tiene nombre de remitente (email.from_alias).",
+    "errorMsg_campaignIntegrityFail-fromTo": "La campaña no tiene remitente (email.from_email en config.json).",
+    "errorMsg_campaignIntegrityFail-content": "La campaña no tiene contenido.",
+    "errorMsg_noListNoSegmentSelected": "La campaña no tiene lista de contactos.",
+    "errorMsg_noContactsInMailLists": "La lista de la campaña no tiene contactos.",
+    "errorMsg_invalidMaillistsSelected": "La lista de la campaña no existe en la cuenta de email.",
+    "errorMsg_maxSimultaneousCampaignLimitExceeded": (
+        "La cuenta de email llegó al máximo de campañas enviándose a la vez: espere a que terminen."),
+    "errorMsg_contactListFilter": "La cuenta de email no tiene permiso para enviar campañas.",
+    "errorMsg_spamRateErrorThreshold": (
+        "La campaña no pasó el control de SPAM de la plataforma de email: revise el asunto y el contenido."),
 }
 
 
@@ -103,7 +141,28 @@ def _error_api(codigo) -> str:
 
 
 class EmailTimeoutError(EmailClientError):
-    """La API no respondió a tiempo: la operación pudo quedar hecha o no."""
+    """
+    La API recibió la petición y no dio una respuesta clara (tardó, cortó la
+    conexión o falló el servidor): la operación pudo quedar hecha o no. Quien
+    llama revisa cómo quedó (la campaña existe, salió...) antes de decidir.
+    """
+
+
+def _peticion_no_salio(e: Exception) -> bool:
+    """
+    True si la petición no llegó a la API (no se pudo conectar): darla por
+    fallida no deja nada hecho. Cualquier otro error de red (la respuesta tardó o
+    la conexión se cortó esperándola) deja la duda: la API pudo hacerla.
+    Con los reintentos de conexión de la sesión (Retry con read=0) una respuesta
+    que tarda no llega como Timeout sino como ConnectionError(MaxRetryError(
+    ReadTimeoutError)): el 02/12/2026 por eso nunca se revisó si las campañas
+    habían salido y cada lote se dio por perdido.
+    """
+    if isinstance(e, requests.exceptions.ConnectTimeout):
+        return True
+    razon = e.args[0] if e.args else None
+    razon = getattr(razon, "reason", razon)  # MaxRetryError -> su causa
+    return isinstance(razon, ConnectTimeoutError)  # NewConnectionError también lo es
 
 
 class EmailClient:
@@ -142,23 +201,52 @@ class EmailClient:
             self._hilo.sesion = sesion
         return sesion
 
-    def _leer(self, metodo: str, url: str, **kwargs) -> requests.Response:
+    def _repetible(self, metodo: str, url: str, intentos: int, esperas, **kwargs) -> requests.Response:
         """
-        Petición de solo lectura con reintentos también si la respuesta tarda o
-        se corta (INTENTOS_LECTURA). Las escrituras (crear, editar, enviar) no
-        pasan por aquí: repetirlas podría duplicar.
+        Petición que se puede repetir sin duplicar nada (lecturas, cargar o
+        suscribir contactos): si la respuesta tarda o la conexión se corta se
+        repite con una conexión nueva, esperando esperas[0], esperas[1]... Crear
+        o enviar campañas no pasan por aquí: repetirlas podría duplicar.
         """
         kwargs.setdefault("timeout", (TIMEOUT_CONEXION, TIMEOUT_RESPUESTA))
-        for intento in range(INTENTOS_LECTURA):
+        for intento in range(intentos):
             try:
                 return self.session.request(metodo, url, **kwargs)
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-                if intento == INTENTOS_LECTURA - 1:
+                if intento == intentos - 1:
                     raise
-                espera = ESPERAS_LECTURA[min(intento, len(ESPERAS_LECTURA) - 1)]
+                espera = esperas[min(intento, len(esperas) - 1)]
                 logger.warning(f"⚠️ La API de email no respondió ({url.split('/v1/', 1)[-1]}, {type(e).__name__}): "
-                               f"intento {intento + 2} de {INTENTOS_LECTURA} en {espera} s")
+                               f"intento {intento + 2} de {intentos} en {espera} s con otra conexión")
+                self.session.close()  # la sesión sigue sirviendo: la próxima petición abre una conexión nueva
                 time.sleep(espera)
+
+    def _leer(self, metodo: str, url: str, **kwargs) -> requests.Response:
+        """Petición de solo lectura, con reintentos (INTENTOS_LECTURA)."""
+        return self._repetible(metodo, url, INTENTOS_LECTURA, ESPERAS_LECTURA, **kwargs)
+
+    # ==================================================
+    # 💳 CUENTA
+    # ==================================================
+
+    def suscripcion(self) -> Dict:
+        """
+        Plan y saldo de la cuenta (GET /v1/administrator/profile → data.subscription):
+        {"Type": "Prepaid", "Credits": 0} o, en plan mensual, también Quota,
+        TermBegin y TermEnd. Credits = créditos disponibles (uno por email). El
+        resto del perfil (nombre, correo del administrador) no se devuelve.
+        Sin créditos la plataforma deja las campañas en Paused sin enviar: así
+        quedaron la 364 a la 371 (2 y 3/12/2026), con la cuenta prepago en 0.
+        """
+        url = f"{BASE_URL}/administrator/profile"
+        try:
+            resp = self._leer("GET", url, timeout=(TIMEOUT_CONEXION, 20))
+            result = resp.json()
+            if result.get("status") == "ok":
+                return (result.get("data") or {}).get("subscription") or {}
+            raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
+        except requests.exceptions.RequestException as e:
+            raise EmailClientError(f"Error de red: {e}")
 
     # ==================================================
     # 📋 CONTACTOS
@@ -174,9 +262,9 @@ class EmailClient:
                 data[f"customFields[{field_id}]"] = value
         
         try:
-            resp = self.session.post(url, data=data, timeout=(TIMEOUT_CONEXION, TIMEOUT_RESPUESTA))
+            resp = self._repetible("POST", url, INTENTOS_CONTACTO, ESPERAS_CONTACTO, data=data)
             result = resp.json()
-            
+
             if result.get("status") == "ok":
                 logger.debug(f"✅ Contacto creado: {enmascarar_email(email)}")
                 return {"success": True, "data": result.get("data", {})}
@@ -230,7 +318,7 @@ class EmailClient:
             data[f"customFields[{field_id}]"] = value
 
         try:
-            resp = self.session.post(url, data=data, timeout=(TIMEOUT_CONEXION, TIMEOUT_RESPUESTA))
+            resp = self._repetible("POST", url, INTENTOS_CONTACTO, ESPERAS_CONTACTO, data=data)
             result = resp.json()
 
             if result.get("status") == "ok":
@@ -289,7 +377,7 @@ class EmailClient:
                     # lista existente no sirve, el envío necesita su id).
                     logger.warning(f"⚠️ Lista ya existe: {nombre}; se crea con otro nombre")
                     return self.crear_lista(f"{nombre}_{uuid4().hex[:6]}", _reintento=True)
-                raise EmailClientError(_error_api(result.get("code", "Error")))
+                raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
             return {"success": False, "error": result}
         
         except requests.exceptions.RequestException as e:
@@ -299,35 +387,23 @@ class EmailClient:
         """
         Suscribe contactos a una lista.
         POST /v1/contacts/suscribe
-        Si la conexión se corta (RemoteDisconnected, conexión reiniciada) se
-        repite: no envía nada, solo agrega a la lista. Si tarda no se repite.
+        Si la conexión se corta (RemoteDisconnected, conexión reiniciada) o
+        tarda, se repite (INTENTOS_SUSCRIBIR): no envía nada, solo agrega a la lista.
         """
         url = f"{BASE_URL}/contacts/suscribe"
         data = {"listId": list_id}
-        
+
         for i, cid in enumerate(contact_ids):
             data[f"contactsIds[{i}]"] = cid
-        
+
         try:
-            for intento in range(1, INTENTOS_SUSCRIBIR + 1):
-                try:
-                    resp = self.session.post(url, data=data, timeout=(TIMEOUT_CONEXION, 60))
-                    break
-                except requests.exceptions.ConnectTimeout:
-                    raise  # ya se reintentó al conectar (REINTENTOS_CONEXION)
-                except requests.exceptions.ConnectionError as e:
-                    if intento == INTENTOS_SUSCRIBIR:
-                        raise
-                    logger.warning(f"⚠️ La API de email cortó la conexión suscribiendo {len(contact_ids)} "
-                                   f"contacto(s) ({type(e).__name__}): intento {intento + 1} de "
-                                   f"{INTENTOS_SUSCRIBIR} con otra conexión")
-                    self.session.close()
-                    time.sleep(2)
+            resp = self._repetible("POST", url, INTENTOS_SUSCRIBIR, ESPERAS_SUSCRIBIR, data=data,
+                                   timeout=(TIMEOUT_CONEXION, 60))
             result = resp.json()
             
             if result.get("status") == "ok":
                 return {"success": True, "data": result}
-            raise EmailClientError(_error_api(result.get("code", "Error")))
+            raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
         
         except requests.exceptions.RequestException as e:
             raise EmailClientError(f"Error de red: {e}")
@@ -351,17 +427,27 @@ class EmailClient:
         
         try:
             resp = self.session.post(url, data=data, timeout=(TIMEOUT_CONEXION, TIMEOUT_CAMPANA))
-            result = resp.json()
+            try:
+                result = resp.json()
+            except ValueError:
+                result = {}
 
             if result.get("status") == "ok":
                 logger.info(f"✅ Campaña creada: ID {result.get('data', {}).get('id')}")
                 return {"success": True, "data": result.get("data", {})}
-            raise EmailClientError(_error_api(result.get("code", "Error")))
+            # 01/12/2026: con una plantilla de 3,4 MB respondió HTTP 500 "Server Error"
+            # (sin code) y dejó la campaña a medio crear; antes solo se veía "Error".
+            motivo = _error_api(result.get("code") or result.get("message") or "Error")
+            logger.error(f"❌ campaign/create respondió HTTP {resp.status_code}: {resp.text[:300]}")
+            if resp.status_code >= 500:
+                raise EmailClientError(f"La plataforma de email falló al crear la campaña "
+                                       f"(HTTP {resp.status_code}: {motivo}).")
+            raise EmailClientError(motivo)
 
-        except requests.exceptions.Timeout as e:
-            raise EmailTimeoutError(f"La API de email no respondió a tiempo creando la campaña: {e}")
         except requests.exceptions.RequestException as e:
-            raise EmailClientError(f"Error de red: {e}")
+            if _peticion_no_salio(e):
+                raise EmailClientError(f"Error de red: {e}")
+            raise EmailTimeoutError(f"La API de email no respondió a tiempo creando la campaña: {e}")
 
     def enviar_campana(self, campana_id: int, send_now: int = 1, send_date: Optional[str] = None) -> Dict:
 
@@ -371,19 +457,30 @@ class EmailClient:
         if send_now == 0 and send_date:
             data["sendDate"] = send_date
 
+        inicio = time.monotonic()
         try:
-            resp = self.session.post(url, data=data, timeout=(TIMEOUT_CONEXION, TIMEOUT_CAMPANA))
-            result = resp.json()
-
-            if result.get("status") == "ok":
-                logger.info(f"✅ Campaña {campana_id}: la API aceptó el envío")
-                return {"success": True, "data": result.get("data", {})}
-            raise EmailClientError(_error_api(result.get("code", "Error")))
-
-        except requests.exceptions.Timeout as e:
-            raise EmailTimeoutError(f"La API de email no respondió a tiempo enviando la campaña {campana_id}: {e}")
+            resp = self.session.post(url, data=data, timeout=(TIMEOUT_CONEXION, TIMEOUT_ENVIO_CAMPANA))
         except requests.exceptions.RequestException as e:
-            raise EmailClientError(f"Error de red: {e}")
+            if _peticion_no_salio(e):
+                raise EmailClientError(f"Error de red: {e}")
+            raise EmailTimeoutError(f"La API de email no respondió enviando la campaña {campana_id} "
+                                    f"(esperó {time.monotonic() - inicio:.0f} s): {e}")
+        demora = time.monotonic() - inicio
+        try:
+            result = resp.json()
+        except ValueError:
+            result = {}
+
+        if result.get("status") == "ok":
+            logger.info(f"✅ Campaña {campana_id}: la API aceptó el envío ({demora:.0f} s)")
+            return {"success": True, "data": result.get("data", {})}
+        logger.error(f"❌ campaign/send de la campaña {campana_id} respondió HTTP {resp.status_code} "
+                     f"en {demora:.0f} s: {resp.text[:300]}")
+        if resp.status_code >= 500:
+            # El servidor falló a mitad: la campaña pudo arrancar igual (lo dice su estado).
+            raise EmailTimeoutError(f"La plataforma de email falló enviando la campaña {campana_id} "
+                                    f"(HTTP {resp.status_code}).")
+        raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
 
     def buscar_campana_por_nombre(self, nombre: str) -> Optional[Dict]:
         """La campaña más reciente con ese nombre exacto (o None)."""
@@ -411,7 +508,7 @@ class EmailClient:
             
             if result.get("status") == "ok":
                 return {"success": True, "data": result.get("data", {})}
-            raise EmailClientError(_error_api(result.get("code", "Error")))
+            raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
         
         except requests.exceptions.RequestException as e:
             raise EmailClientError(f"Error de red: {e}")
@@ -429,7 +526,7 @@ class EmailClient:
             
             if result.get("status") == "ok":
                 return {"success": True, "data": result.get("data", {})}
-            raise EmailClientError(_error_api(result.get("code", "Error")))
+            raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
         
         except requests.exceptions.RequestException as e:
             raise EmailClientError(f"Error de red: {e}")
@@ -448,7 +545,7 @@ class EmailClient:
             
             if result.get("status") == "ok":
                 return {"success": True, "data": result}
-            raise EmailClientError(_error_api(result.get("code", "Error")))
+            raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
         
         except requests.exceptions.RequestException as e:
             raise EmailClientError(f"Error de red: {e}")
@@ -467,7 +564,7 @@ class EmailClient:
             
             if result.get("status") == "ok":
                 return {"success": True, "html": result.get("html", "")}
-            raise EmailClientError(_error_api(result.get("code", "Error")))
+            raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
         
         except requests.exceptions.RequestException as e:
             raise EmailClientError(f"Error de red: {e}")
@@ -488,7 +585,7 @@ class EmailClient:
                 campos = result.get("data", {}).get("data", [])
                 _guardar_campos(self.api_key, campos)
                 return {"success": True, "data": campos}
-            raise EmailClientError(_error_api(result.get("code", "Error")))
+            raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
 
         except requests.exceptions.RequestException as e:
             # La API no respondió: los campos casi nunca cambian, se usan los últimos leídos.
@@ -522,7 +619,7 @@ class EmailClient:
                 if "is_used" in str(result.get("code", "")):
                     logger.warning(f"⚠️ El campo '{nombre}' ya existe")
                     return {"success": True, "ya_existe": True}
-                raise EmailClientError(_error_api(result.get("code", "Error")))
+                raise EmailClientError(_error_api(result.get("code") or result.get("message") or "Error"))
             return {"success": False, "error": result}
         
         except requests.exceptions.RequestException as e:

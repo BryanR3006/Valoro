@@ -85,6 +85,11 @@
   }
   .hp-sql { font-family: 'JetBrains Mono', 'Consolas', monospace; font-size: 0.78rem; max-height: 180px; overflow: auto; }
   .hp-html { width: 100%; height: 320px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: #fff; }
+  /* Título "Mensaje" del email con los botones Ver código / Copiar HTML */
+  .hp-mensaje-titulo { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin: 14px 0 6px; }
+  .hp-mensaje-titulo .hp-bloque-titulo { margin: 0; }
+  .hp-mensaje-botones { display: flex; gap: 6px; }
+  .hp-codigo { width: 100%; height: 320px; resize: vertical; font-family: 'JetBrains Mono', 'Consolas', monospace; font-size: 0.76rem; white-space: pre; }
   #editarModal .sms-field { margin-bottom: 14px; }
   #editarModal .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   #editarModal .form-row .sms-field { margin-bottom: 14px; }
@@ -370,7 +375,7 @@
       estado: p.estado, error: p.ultimo_error || '',
       ejecutada: !!p.fecha_ejecucion, ejecucion: fmtColombia(p.fecha_ejecucion),
       enviados: p.ultimo_enviados, destinatarios: null,
-      consulta: p.consulta_sql || '', origen: 'consulta',
+      consulta: p.origen === 'excel' ? '' : (p.consulta_sql || ''), origen: p.origen || 'consulta',
       idMensaje: p.id_mensaje || '', idCampana: p.id_campana || '',
       orden: msColombia(p.fecha_creacion),
       puedeEditar: !['enviando', 'enviado'].includes(p.estado),
@@ -619,16 +624,61 @@
       html += `<div class="hp-bloque-titulo">Mensaje</div><div class="hp-texto">${esc(p.mensaje)}</div>`;
     } else {
       html += `<div class="hp-bloque-titulo">Asunto</div><div class="hp-texto">${esc(p.asunto) || '—'}</div>
-        <div class="hp-bloque-titulo">Mensaje</div><iframe class="hp-html" sandbox="" id="verHtml"></iframe>`;
+        <div class="hp-mensaje-titulo">
+          <div class="hp-bloque-titulo">Mensaje</div>
+          <div class="hp-mensaje-botones">
+            <button type="button" class="btn btn-outline-secondary btn-sm" id="verCodigo"><i class="fas fa-code"></i> Ver código</button>
+            <button type="button" class="btn btn-outline-secondary btn-sm" id="verCopiar"><i class="fas fa-copy"></i> Copiar HTML</button>
+          </div>
+        </div>
+        <iframe class="hp-html" sandbox="" id="verHtml"></iframe>
+        <textarea class="hp-texto hp-codigo" id="verHtmlCodigo" readonly style="display:none;"></textarea>`;
     }
     html += `<div class="hp-bloque-titulo">Base</div>` + (p.origen === 'excel'
       ? `<div class="hp-texto"><i class="fas fa-file-excel"></i> ${esc(p.raw.consulta_sql || 'Excel')}</div>`
       : `<div class="hp-texto hp-sql">${esc(p.consulta) || '—'}</div>`);
     $('verCuerpo').innerHTML = html;
     // El HTML del email se muestra aislado (iframe sin scripts).
-    if (p.canal === 'email') $('verHtml').srcdoc = p.mensaje || '';
+    if (p.canal === 'email') {
+      const codigo = p.mensaje || '';
+      $('verHtml').srcdoc = codigo;
+      $('verHtmlCodigo').value = codigo;
+      $('verCodigo').addEventListener('click', () => {
+        // Alterna entre la vista previa y el código HTML (seleccionable a mano).
+        const verCodigo = $('verHtmlCodigo').style.display === 'none';
+        $('verHtmlCodigo').style.display = verCodigo ? '' : 'none';
+        $('verHtml').style.display = verCodigo ? 'none' : '';
+        $('verCodigo').innerHTML = verCodigo ? '<i class="fas fa-eye"></i> Ver vista previa' : '<i class="fas fa-code"></i> Ver código';
+      });
+      $('verCopiar').addEventListener('click', async () => {
+        if (!codigo) { toast('Esta programación no tiene HTML para copiar', 'warning'); return; }
+        try {
+          await copiarTexto(codigo);
+          toast('HTML del email copiado', 'success');
+        } catch (e) { toast('No se pudo copiar el HTML: usa "Ver código" y cópialo a mano', 'danger'); }
+      });
+    }
     $('verEditar').style.display = p.puedeEditar ? '' : 'none';
     $('verModal').classList.add('active');
+  }
+
+  // navigator.clipboard solo existe en https o localhost; si se abre la app por la IP
+  // de la red (http://192.168…) se copia con un textarea temporal.
+  async function copiarTexto(texto) {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(texto);
+      return;
+    }
+    const area = document.createElement('textarea');
+    area.value = texto;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    if (!ok) throw new Error('copia rechazada');
   }
   $('verEditar').addEventListener('click', () => { cerrar('verModal'); abrirEditar(viendo); });
 

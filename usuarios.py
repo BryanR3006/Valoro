@@ -78,7 +78,8 @@ ESCRITURAS_BLOQUEADAS_LECTORES = set()
 LECTURAS_POST = set()
 
 # GET que se registran igual (descargas de datos).
-DESCARGAS = {"/api/dashboards/exportar", "/api/envios/exportar", "/api/sms/excel/plantilla"}
+DESCARGAS = {"/api/dashboards/exportar", "/api/envios/exportar", "/api/sms/excel/plantilla",
+             "/api/email/excel/plantilla"}
 PREFIJOS_DESCARGAS = ("/downloads/",)
 
 # Canal de cada ruta (el primero que coincide). "/" va aparte.

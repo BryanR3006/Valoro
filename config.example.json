@@ -12,6 +12,7 @@
     "from_email": "",
     "from_alias": "",
     "max_workers": 5,
+    "tamano_lote": 5000,
     "senuelos": []
   },
   "infobip": {

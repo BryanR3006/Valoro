@@ -65,6 +65,7 @@ def _ensure_programacion_email_columns():
         "ultimo_intento": "DATETIME",
         "id_mensaje": "TEXT",
         "id_campana": "TEXT",
+        "filas_excel": "TEXT",
     })
 
 
@@ -234,7 +235,11 @@ class ProgramacionEmail(db.Model):
     fecha_fin = db.Column(db.String(10), nullable=True)
     intervalo_minutos = db.Column(db.Integer, nullable=True)
     hora_fin = db.Column(db.String(5), nullable=True)
+    # Con Excel: "Excel: <archivo>" (para verlo en las listas) y las filas en filas_excel.
     consulta_sql = db.Column(db.Text, nullable=False)
+    # Filas del Excel (JSON) cuando la base no sale de una consulta. Solo simples:
+    # la base de un Excel no cambia de un día a otro.
+    filas_excel = db.Column(db.Text, nullable=True)
     plantilla = db.Column(db.Text, nullable=False)
     asunto = db.Column(db.String(255), nullable=False, default='')
     campana = db.Column(db.String(255), nullable=False, default='')
@@ -274,6 +279,7 @@ class ProgramacionEmail(db.Model):
             "intervalo_minutos": self.intervalo_minutos,
             "hora_fin": self.hora_fin,
             "consulta_sql": self.consulta_sql,
+            "origen": "excel" if self.filas_excel else "consulta",
             "plantilla": self.plantilla,
             "asunto": self.asunto or "",
             "campana": self.campana or "",

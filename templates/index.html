@@ -45,7 +45,9 @@
   .inicio-avisos { margin-bottom: 18px; }
 
   /* Saldo y consumo */
-  .inicio-saldo { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  /* Una fila por canal (SMS arriba, email abajo): saldo, consumido hoy, consumido en el mes. */
+  .inicio-saldo { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 900px) { .inicio-saldo { grid-template-columns: 1fr; } }
   .cifra .cifra-valor.chico { font-size: 1.5rem; }
   .cifra.alerta { border-color: var(--danger); }
   .cifra.alerta .cifra-valor { color: var(--danger); }
@@ -147,10 +149,20 @@
     <div class="cifra-valor chico" id="consumoMes">—</div>
     <div class="cifra-nota" id="consumoMesNota">Infobip Valoro</div>
   </div>
+  <div class="cifra" id="cifraSaldoEmail">
+    <div class="cifra-etiqueta"><i class="fas fa-wallet"></i> Saldo Envíalo Simple (email)</div>
+    <div class="cifra-valor chico" id="saldoEmail">—</div>
+    <div class="cifra-nota" id="saldoEmailNota">cargando...</div>
+  </div>
   <div class="cifra">
-    <div class="cifra-etiqueta"><i class="fas fa-envelope-open-text"></i> Emails este mes</div>
+    <div class="cifra-etiqueta"><i class="fas fa-coins"></i> Consumido email hoy</div>
+    <div class="cifra-valor chico" id="emailsHoy">—</div>
+    <div class="cifra-nota" id="emailsHoyNota">EmailLog</div>
+  </div>
+  <div class="cifra">
+    <div class="cifra-etiqueta"><i class="fas fa-calendar-alt"></i> Consumido email este mes</div>
     <div class="cifra-valor chico" id="emailsMes">—</div>
-    <div class="cifra-nota" id="emailsMesNota">EmailLog · la plataforma de email no da el saldo por API</div>
+    <div class="cifra-nota" id="emailsMesNota">EmailLog</div>
   </div>
 </div>
 
@@ -257,7 +269,20 @@ function htmlTurnos(p) {
     (ultimo ? `<div class="turno-detalle">Último (${escapeHtml(ultimo.turno || ultimo.a_las)}): ${escapeHtml(detalleTurno(ultimo))}</div>` : '');
 }
 
-// Saldo de Infobip y lo consumido (/api/inicio/saldo).
+// Nota del saldo de email: sin créditos la plataforma pausa las campañas y no sale nada.
+function notaSaldoEmail(email) {
+  if (email.creditos === null || email.creditos === undefined) return 'no se pudo leer el saldo de la cuenta';
+  if (email.creditos <= 0) return 'sin créditos: las campañas quedan en pausa y no sale ningún email. Recarga en Envíalo Simple';
+  const plan = email.plan === 'mensual'
+    ? `plan mensual${email.cupo ? ` de ${numero(email.cupo)}` : ''}${email.vence ? ` hasta el ${email.vence}` : ''}`
+    : 'prepago';
+  const alcanza = email.alcanza_dias === null || email.alcanza_dias === undefined ? ''
+    : email.alcanza_dias < 1 ? ' · alcanza para menos de 1 día al envío promedio del mes'
+    : ` · alcanza para ~${numero(email.alcanza_dias)} días al envío promedio del mes`;
+  return `1 crédito por email · ${plan}${alcanza}`;
+}
+
+// Saldo de Infobip y de Envíalo Simple, y lo consumido (/api/inicio/saldo).
 function cargarSaldo() {
   fetch('/api/inicio/saldo')
     .then(r => r.json())
@@ -273,9 +298,16 @@ function cargarSaldo() {
       document.getElementById('consumoHoyNota').textContent = `${numero(sms.sms_hoy)} SMS hoy (cuenta Infobip de Valoro, se actualiza cada 5 min)`;
       document.getElementById('consumoMes').textContent = pesos(sms.costo_mes);
       document.getElementById('consumoMesNota').textContent = `${numero(sms.sms_mes)} SMS en el mes`;
+      document.getElementById('saldoEmail').textContent =
+        email.creditos === null || email.creditos === undefined ? '—' : `${numero(email.creditos)} créditos`;
+      document.getElementById('saldoEmailNota').textContent = notaSaldoEmail(email);
+      // Sin créditos o menos de 3 días: en rojo, como el de SMS.
+      document.getElementById('cifraSaldoEmail').classList.toggle('alerta', email.creditos !== null
+        && email.creditos !== undefined && (email.creditos <= 0 || (email.alcanza_dias !== null && email.alcanza_dias < 3)));
+      document.getElementById('emailsHoy').textContent = numero(email.enviados_hoy);
+      document.getElementById('emailsHoyNota').textContent = 'emails hoy (EmailLog)';
       document.getElementById('emailsMes').textContent = numero(email.enviados_mes);
-      document.getElementById('emailsMesNota').textContent =
-        `${numero(email.enviados_hoy)} hoy · EmailLog (la plataforma de email no da el saldo por API)`;
+      document.getElementById('emailsMesNota').textContent = 'emails en el mes (EmailLog)';
       document.getElementById('avisosSaldo').innerHTML = (data.avisos || []).map(a =>
         `<div class="alert alert-warning"><i class="fas fa-exclamation-circle"></i> ${escapeHtml(a)}</div>`).join('');
     })

@@ -160,7 +160,12 @@
                     <div class="page-sub">{% block page_subtitle %}{% endblock %}</div>
                 </div>
             </div>
-            
+
+            {% if usuario_actual %}
+            {# Envíos de email corriendo (manuales y programados): barra de avance, static/js/avance_email.js #}
+            <div id="enviosEmailCurso" class="envios-email-curso" hidden></div>
+            {% endif %}
+
             {% block content %}{% endblock %}
         </div>
         
@@ -265,6 +270,7 @@
 })();
 </script>
 <script src="{{ url_for('static', filename='js/horarios.js') }}"></script>
+{% if usuario_actual %}<script src="{{ url_for('static', filename='js/avance_email.js') }}"></script>{% endif %}
 {% block extra_js %}{% endblock %}
 </body>
 </html>

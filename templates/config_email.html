@@ -7,7 +7,7 @@
 {% block title %}{{ 'Programaciones email' if programar else 'Enviar Email' }}{% endblock %}
 
 {% block page_title %}<h1>{{ 'Programaciones email' if programar else 'Enviar Email' }}</h1>{% endblock %}
-{% block page_subtitle %}{% if programar %}Envíos simples (una vez) o recurrentes (todos los días a esa hora). Abajo están las programaciones creadas.{% else %}Destinatarios desde BigQuery · Envío inmediato vía la API de email{% endif %}{% endblock %}
+{% block page_subtitle %}{% if programar %}Envíos simples (una vez) o recurrentes (todos los días a esa hora). Abajo están las programaciones creadas.{% else %}Destinatarios desde BigQuery o Excel · Envío inmediato vía la API de email{% endif %}{% endblock %}
 
 {% block extra_css %}
 <style>
@@ -48,6 +48,19 @@
     font-size: 0.76rem; color: var(--text-secondary); margin-top: 5px;
     display: flex; justify-content: space-between; align-items: center;
   }
+
+  /* Origen de la base: consulta o Excel (como en SMS) */
+  .em-origen {
+    display: inline-flex; gap: 2px; background: var(--border-light);
+    border-radius: 8px; padding: 3px; margin-bottom: 10px;
+  }
+  .em-origen button {
+    padding: 5px 14px; border: none; border-radius: 6px; background: transparent;
+    font-weight: 600; font-size: 0.78rem; color: var(--text-secondary); cursor: pointer;
+  }
+  .em-origen button.active { background: var(--bg-card); color: var(--primary); box-shadow: var(--shadow-sm); }
+  .em-excel-resumen { font-size: 0.78rem; color: var(--text-secondary); margin-top: 8px; line-height: 1.5; }
+  .em-excel-resumen code { font-size: 0.72rem; }
 
   textarea.textarea-code {
     min-height: 140px; font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
@@ -135,6 +148,9 @@
   .em-result { margin-top: 20px; display: none; }
   .em-result.visible { display: block; animation: fadeIn 0.3s ease; }
 
+  /* AVANCE DEL ENVÍO: la barra de valoro.css (.avance-email), aquí bajo el botón de enviar */
+  #envioAvance { margin-top: 18px; }
+
   /* TOAST */
   #emToastArea {
     position: fixed; top: 1.2rem; right: 1.2rem; z-index: 9999;
@@ -185,10 +201,31 @@
       <!-- PANEL ENVIAR -->
       <div class="em-tab-panel active" id="panel-send">
 
+        <!-- ORIGEN DE LA BASE (como en SMS) -->
+        <div class="em-origen" id="emOrigen">
+          <button type="button" class="active" data-origen="consulta"><i class="fas fa-database"></i> Consulta BigQuery</button>
+          <button type="button" data-origen="excel"><i class="fas fa-file-excel"></i> Excel</button>
+        </div>
+
+        <!-- EXCEL -->
+        <div class="em-field" id="excelField" style="display:none;">
+          <label for="excelFile">
+            <i class="fas fa-file-excel"></i> Base en Excel
+            <span class="badge-required">requerido</span>
+          </label>
+          <input id="excelFile" type="file" accept=".xlsx" class="form-control">
+          <div class="em-help">
+            <span>Una fila por cliente: columna <code>Email</code> (o <code>Correo</code>) y una por cada variable de la plantilla.
+              Los números salen sin formato (1250000): si los quieres con puntos o $, escríbelos como texto.</span>
+            <a href="/api/email/excel/plantilla" id="excelPlantilla" title="Excel vacío con Email y las variables de la plantilla elegida"><i class="fas fa-download"></i> Plantilla</a>
+          </div>
+          <div class="em-excel-resumen" id="excelResumen"></div>
+        </div>
+
         <!-- CONSULTA SQL -->
-        <div class="em-field">
+        <div class="em-field" id="queryField">
           <label for="query">
-            <i class="fas fa-database"></i> Consulta SQL 
+            <i class="fas fa-database"></i> Consulta SQL
             <span class="badge-required">requerido</span>
           </label>
           <textarea id="query" class="form-control textarea-code" placeholder="SELECT email, nombre, monto FROM ..." rows="4">SELECT * FROM Temporal.sms_prueba_python WHERE email IS NOT NULL</textarea>
@@ -355,6 +392,22 @@
           </button>
         </div>
 
+        <!-- AVANCE DEL ENVÍO -->
+        <div id="envioAvance" class="avance-email enviando solo-enviar" hidden>
+          <div class="avance-email-cabeza">
+            <span class="avance-email-titulo" id="envioAvanceTitulo">Enviando…</span>
+            <span class="avance-email-pct" id="envioAvancePct">0,0 %</span>
+          </div>
+          <div class="avance-email-pista" role="progressbar" aria-label="Avance del envío"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="envioAvanceBarra">
+            <div class="avance-email-relleno" id="envioAvanceRelleno"></div>
+          </div>
+          <div class="avance-email-pie">
+            <span class="avance-email-texto" id="envioAvanceTexto"></span>
+            <span class="avance-email-falta" id="envioAvanceFalta"></span>
+          </div>
+        </div>
+
         <div id="emResult" class="em-result"></div>
       </div>
 
@@ -385,9 +438,12 @@
               <label>Nombre de la campaña <span class="badge-required">requerido</span></label>
               <input id="editProgCampana" class="form-control">
             </div>
-            <div class="em-field">
+            <div class="em-field" id="editProgQueryField">
               <label>Consulta SQL <span class="badge-required">requerido</span></label>
               <textarea id="editProgQuery" class="form-control textarea-code" rows="3"></textarea>
+            </div>
+            <div class="em-help" id="editProgExcelAviso" style="display:none;margin:-6px 0 14px;">
+              <span><i class="fas fa-file-excel"></i> La base salió de un Excel (<span id="editProgExcelArchivo"></span>): no se cambia aquí y solo puede ser simple.</span>
             </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
               <div class="em-field">
@@ -676,9 +732,77 @@
     return (p.fecha_programada || '').replace('T', ' ').slice(0, 16);
   }
 
+  // ========== ORIGEN: CONSULTA O EXCEL (como en SMS) ==========
+  // El Excel se sube una vez (/api/email/excel) y las demás llamadas mandan su excel_id.
+  const excelFileEl = document.getElementById('excelFile');
+  const excelResumenEl = document.getElementById('excelResumen');
+  const tipoProgramacionEl = document.getElementById('tipoProgramacion');
+  let origen = 'consulta';
+  let excelId = null;
+
+  function limpiarExcel() {
+    excelId = null;
+    excelFileEl.value = '';
+    excelResumenEl.innerHTML = '';
+  }
+
+  document.querySelectorAll('#emOrigen button').forEach(btn => btn.addEventListener('click', () => {
+    origen = btn.dataset.origen;
+    const excel = origen === 'excel';
+    document.querySelectorAll('#emOrigen button').forEach(b => b.classList.toggle('active', b === btn));
+    document.getElementById('excelField').style.display = excel ? 'block' : 'none';
+    document.getElementById('queryField').style.display = excel ? 'none' : 'block';
+    previewBtn.innerHTML = `<i class="fas fa-eye"></i> ${excel ? 'Probar base' : 'Probar consulta'}`;
+    // Con Excel solo se programa una vez: la base no cambia de un día a otro.
+    if (excel) tipoProgramacionEl.value = 'simple';
+    tipoProgramacionEl.querySelector('option[value="recurrente"]').disabled = excel;
+    horarioNuevo.mostrar();
+    clearResult();
+    rowCount.textContent = '0 filas';
+  }));
+
+  excelFileEl.addEventListener('change', async () => {
+    excelId = null;
+    excelResumenEl.innerHTML = '';
+    clearResult();
+    const archivo = excelFileEl.files[0];
+    if (!archivo) return;
+    const form = new FormData();
+    form.append('file', archivo);
+    excelResumenEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Leyendo el Excel...';
+    try {
+      const resp = await fetch('/api/email/excel', { method: 'POST', body: form });
+      let data;
+      try { data = await resp.json(); } catch (e) { data = { message: `Error HTTP ${resp.status}` }; }
+      if (!resp.ok || !data.success) throw new Error(data.message || `Error HTTP ${resp.status}`);
+      excelId = data.excel_id;
+      excelResumenEl.innerHTML =
+        `<strong>✅ ${escapeHtml(data.archivo)}</strong>: ${data.total_filas} filas · correo en la columna <code>${escapeHtml(data.columna_email)}</code>` +
+        (data.sin_email ? ` · <span style="color:var(--danger);">${data.sin_email} sin correo</span>` : '') +
+        `<br>Variables para la plantilla: ${(data.columnas || []).map(c => `<code>{{'{{'}}${escapeHtml(c)}{{'}}'}}</code>`).join(' ')}`;
+      rowCount.textContent = `${data.total_filas} filas`;
+      showToast(`✅ Excel cargado: ${data.total_filas} filas. Ahora "Probar base".`, 'success', 4000);
+    } catch (error) {
+      excelResumenEl.innerHTML = `<span style="color:var(--danger);">❌ ${escapeHtml(error.message)}</span>`;
+      showToast(`❌ ${escapeHtml(error.message)}`, 'danger');
+    }
+  });
+
+  // Plantilla del Excel: columna Email y una por cada variable del asunto y el HTML de ahora.
+  document.getElementById('excelPlantilla').addEventListener('click', function() {
+    const params = new URLSearchParams();
+    const vistas = new Set();
+    // Llaves escapadas: sin la barra, Jinja tomaría las dos llaves seguidas como suyas.
+    for (const m of `${asuntoEl.value} ${plantillaEl.value}`.matchAll(/\{\{\s*([^{}]+?)\s*\}\}/g)) {
+      if (!vistas.has(m[1].toLowerCase())) { vistas.add(m[1].toLowerCase()); params.append('variable', m[1]); }
+    }
+    this.href = '/api/email/excel/plantilla' + (vistas.size ? `?${params}` : '');
+  });
+
   function getPayload() {
     return {
-      query: queryEl.value.trim(),
+      query: origen === 'excel' ? '' : queryEl.value.trim(),
+      excel_id: origen === 'excel' ? excelId : null,
       asunto: asuntoEl.value.trim(),
       plantilla: plantillaEl.value.trim(),
       campana: campanaEl.value.trim(),
@@ -693,10 +817,12 @@
   }
 
   // Campos obligatorios que faltan (mismos nombres que devuelve el servidor).
-  function faltantes(p, { conNombre = true, conAsunto = true, conFecha = false } = {}) {
+  // conBase=false: al editar una programación de Excel (su base no se cambia).
+  function faltantes(p, { conNombre = true, conAsunto = true, conFecha = false, conBase = true } = {}) {
     const faltan = [];
     if (conNombre && !p.campana) { faltan.push('nombre de la campaña'); campanaEl.focus(); }
-    if (!p.query) faltan.push('consulta SQL');
+    // Solo el formulario de crear trae excel_id; el de editar es siempre consulta.
+    if (conBase && !p.query && !p.excel_id) faltan.push('excel_id' in p && origen === 'excel' ? 'base en Excel' : 'consulta SQL');
     if (conAsunto && !p.asunto) faltan.push('asunto');
     if (!p.plantilla) faltan.push('mensaje (contenido HTML)');
     // Mismos nombres que devuelve el servidor (y que SMS).
@@ -972,7 +1098,7 @@
     previewCount.textContent = 'desactualizada';
     const aviso = document.getElementById('previewAviso');
     aviso.style.display = 'block';
-    aviso.textContent = '✏️ Cambiaste la plantilla o la consulta: vuelve a "Probar consulta" para ver la vista previa y enviar.';
+    aviso.textContent = `✏️ Cambiaste la plantilla o la base: vuelve a "${origen === 'excel' ? 'Probar base' : 'Probar consulta'}" para ver la vista previa y enviar.`;
   }
 
   document.getElementById('previewPrev').addEventListener('click', () => {
@@ -997,7 +1123,7 @@
 
     try {
       setLoading(previewBtn, true);
-      showToast('🔍 Validando consulta en BigQuery...', 'info', 3000);
+      showToast(origen === 'excel' ? '🔍 Revisando la base del Excel...' : '🔍 Validando consulta en BigQuery...', 'info', 3000);
       
       // 🆕 Usar endpoint de validación (incluye duplicados y blacklist)
       const data = await callAPI('/api/email/validar', payload);
@@ -1016,7 +1142,7 @@
       rowCount.textContent = `${data.total_consulta || 0} filas`;
       pintarVariables(data.variables || []);
       const faltantes = (data.variables || []).filter(v => !v.en_consulta).map(v => v.nombre);
-      if (faltantes.length) showToast(`⚠️ La consulta no trae: ${escapeHtml(faltantes.join(', '))}`, 'warning', 8000);
+      if (faltantes.length) showToast(`⚠️ ${origen === 'excel' ? 'El Excel' : 'La consulta'} no trae: ${escapeHtml(faltantes.join(', '))}`, 'warning', 8000);
       
       const sinCampo = (data.variables || []).filter(v => v.en_consulta && v.sin_campo).map(v => v.nombre);
       if (sinCampo.length) showToast(`⚠️ Sin campo en la cuenta de email (saldrían como texto): ${escapeHtml(sinCampo.join(', '))}`, 'warning', 10000);
@@ -1060,6 +1186,7 @@
 
   // ========== ENVIAR EMAIL ==========
   sendBtn.addEventListener('click', async () => {
+    if (envioEnCurso) { showToast('⚠️ Ya hay un envío en curso: espera a que termine.', 'warning'); return; }
     if (faltantes(getPayload())) return;
     if (!previewData) { showToast('⚠️ Primero prueba la consulta', 'warning'); return; }
     if (totalAEnviar === 0) { showToast('⚠️ No hay destinatarios', 'warning'); return; }
@@ -1067,24 +1194,128 @@
 
     try {
       setLoading(sendBtn, true);
-      showToast('📤 Enviando emails...', 'info', 10000);
+      clearResultBox();
+      // El envío corre en el servidor; la barra muestra su avance hasta que termine.
       const data = await callAPI('/api/email/enviar', getPayload());
-      
-      showResult(`<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <div><strong>✅ Enviados:</strong> ${data.enviados || 0}</div>
-        <div><strong>❌ Fallidos:</strong> ${data.fallidos || 0}</div>
-        <div style="grid-column:1/-1;"><strong>📦 Campaña:</strong> <code>${data.campana_id || 'N/A'}</code>
-          · estado en la plataforma de email: <strong>${escapeHtml(data.estado_campana || '—')}</strong>
-          (${data.destinatarios_campana ?? '—'} destinatarios)</div></div>`);
-      showToast(data.enviados ? `✅ ${data.enviados} emails enviados` : '❌ Error', data.enviados ? 'success' : 'danger');
-      if (data.enviados) clearResult();
-      cargarPlantillas();
-    } catch (e) { 
-      showToast(`❌ ${escapeHtml(e.message)}`, 'danger'); 
-    } finally { 
-      setLoading(sendBtn, false); 
+      seguirEnvio(data.envio_id, campanaEl.value.trim());
+    } catch (e) {
+      showToast(`❌ ${escapeHtml(e.message)}`, 'danger');
+      setLoading(sendBtn, false);
     }
   });
+
+  // ========== AVANCE DEL ENVÍO ==========
+  // La barra avanza pareja entre lecturas (BarraSuave, static/js/avance_email.js) y
+  // muestra décimas: con 27.000 correos un 1 % entero tarda ~20 s en moverse.
+  const avanceEl = document.getElementById('envioAvance');
+  const miles = n => Number(n || 0).toLocaleString('es-CO');
+  const LEER_AVANCE_MS = 1000;
+  // Respaldo por si el script compartido no cargó: la barra salta en vez de deslizarse.
+  const barraAvance = (window.BarraSuave || ((relleno, numero, pista) => ({
+    ir(p) { p = Math.max(0, Math.min(100, Number(p) || 0)); relleno.style.width = p + '%';
+            numero.textContent = p.toFixed(1).replace('.', ',') + ' %'; pista.setAttribute('aria-valuenow', Math.round(p)); },
+    reiniciar() { this.ir(0); },
+  })))(document.getElementById('envioAvanceRelleno'), document.getElementById('envioAvancePct'),
+       document.getElementById('envioAvanceBarra'));
+  const textoFalta = window.textoFaltaEnvio || (() => '');
+  let envioEnCurso = null;
+
+  function clearResultBox() { resultEl.className = 'em-result'; resultEl.innerHTML = ''; }
+
+  function pintarAvance(e) {
+    const estado = e.estado || 'enviando';
+    const pct = Math.max(0, Math.min(100, Number(e.porcentaje) || 0));
+    avanceEl.hidden = false;
+    avanceEl.className = `avance-email solo-enviar ${estado}` + (estado === 'enviando' && pct < 0.5 ? ' preparando' : '');
+    document.getElementById('envioAvanceTitulo').textContent =
+      (estado === 'enviando' ? '📤 Enviando ' : estado === 'error' ? '❌ ' : estado === 'parcial' ? '⚠️ ' : '✅ ')
+      + (e.campana || 'email') + (e.registros ? ` · ${miles(e.registros)} registros` : '')
+      + (e.lotes > 1 ? ` · ${e.lotes} lotes` : '');
+    // Error: la barra se queda donde iba; si salió (todo o en parte), al 100 %.
+    barraAvance.ir(estado === 'enviado' || estado === 'parcial' ? 100 : pct, LEER_AVANCE_MS);
+    const detalle = estado === 'enviando' && e.enviados ? ` <small>· ${miles(e.enviados)} ya enviados</small>` : '';
+    document.getElementById('envioAvanceTexto').innerHTML = escapeHtml(e.texto || '') + detalle;
+    document.getElementById('envioAvanceFalta').textContent = estado === 'enviando' ? textoFalta(e.segundos, pct) : '';
+  }
+
+  function pintarResultadoEnvio(e) {
+    const r = e.resultado || {};
+    const campanas = r.campanas || [];
+    const lineaCampanas = campanas.length > 1
+      ? `<strong>📦 ${campanas.length} lotes:</strong> ` + campanas.map(c =>
+          `lote ${c.lote}: <code>${escapeHtml(String(c.campana_id))}</code> ${escapeHtml(c.estado || '')} (${miles(c.enviados)})`).join(' · ')
+      : `<strong>📦 Campaña:</strong> <code>${escapeHtml(String(r.campana_id ?? 'N/A'))}</code>
+          · estado en la plataforma de email: <strong>${escapeHtml(r.estado_campana || '—')}</strong>
+          (${r.destinatarios_campana ?? '—'} destinatarios)`;
+    const lotesFallidos = (r.lotes_fallidos || []).length
+      ? `<div style="grid-column:1/-1;color:#7a5c00;"><strong>⚠️ No salieron:</strong> ${miles(r.no_enviados)} correos
+          (lote ${r.lotes_fallidos.map(f => f.lote).join(', ')}). ${escapeHtml(r.lotes_fallidos[0].error || '')}
+          Vuelve a enviar y saldrá solo a los que faltan.</div>` : '';
+    showResult(`<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+      <div><strong>✅ Enviados:</strong> ${miles(r.enviados)}</div>
+      <div><strong>❌ Fallidos:</strong> ${miles((r.fallidos || 0) + (r.no_enviados || 0))}</div>
+      <div style="grid-column:1/-1;">${lineaCampanas}</div>${lotesFallidos}</div>`);
+  }
+
+  function terminarEnvio(e) {
+    envioEnCurso = null;
+    setLoading(sendBtn, false);
+    pintarAvance(e);
+    if (e.estado === 'error') {
+      showToast(`❌ ${escapeHtml(e.message || 'No se envió')}`, 'danger', 12000);
+      return;
+    }
+    pintarResultadoEnvio(e);
+    showToast(`${e.estado === 'parcial' ? '⚠️' : '✅'} ${escapeHtml(e.message || 'Envío terminado')}`,
+      e.estado === 'parcial' ? 'warning' : 'success', 12000);
+    const enviados = (e.resultado || {}).enviados;
+    if (enviados) {
+      // clearResult también limpia el cuadro de resultado: se vuelve a pintar.
+      clearResult();
+      pintarResultadoEnvio(e);
+    }
+    cargarPlantillas();
+  }
+
+  async function seguirEnvio(envioId, campana, inicial) {
+    envioEnCurso = envioId;
+    // La barra de arriba de la página (avance_email.js) no lo repite: va aquí.
+    window.envioEmailPropio = envioId;
+    sendBtn.disabled = true;
+    barraAvance.reiniciar();
+    pintarAvance(inicial || { estado: 'enviando', porcentaje: 0, campana, texto: 'Revisando lista negra y enviados de hoy…' });
+    let fallasSeguidas = 0;
+    while (envioEnCurso === envioId) {
+      await new Promise(r => setTimeout(r, LEER_AVANCE_MS));
+      try {
+        const e = await callAPI(`/api/email/envios/${encodeURIComponent(envioId)}`, null, 'GET');
+        fallasSeguidas = 0;
+        if (e.estado === 'enviando') { pintarAvance(e); continue; }
+        terminarEnvio(e);
+        return;
+      } catch (err) {
+        // La app pudo reiniciarse (el envío se pierde) o la red falló un momento.
+        if (++fallasSeguidas >= 5) {
+          envioEnCurso = null;
+          setLoading(sendBtn, false);
+          pintarAvance({ estado: 'error', porcentaje: 0, campana,
+            texto: `No se pudo seguir el avance: ${err.message}. Revisa el Historial de envíos antes de volver a enviar.` });
+          return;
+        }
+      }
+    }
+  }
+
+  // Si hay un envío manual corriendo (p. ej. se recargó la página), se retoma su
+  // barra. Los programados se ven en la barra de arriba de la página.
+  (async () => {
+    if (!document.querySelector('.modo-enviar')) return;
+    try {
+      const data = await callAPI('/api/email/envios', null, 'GET');
+      const ultimo = (data.items || []).filter(e => e.origen !== 'programacion').slice(-1)[0];
+      if (ultimo) { setLoading(sendBtn, true); seguirEnvio(ultimo.id, ultimo.campana, ultimo); }
+    } catch (e) { /* sin envíos en curso */ }
+  })();
 
   // ========== PROGRAMAR ==========
   scheduleBtn.addEventListener('click', async () => {
@@ -1116,12 +1347,14 @@
   // ========== LIMPIAR ==========
   clearBtn.addEventListener('click', () => {
     queryEl.value = ''; asuntoEl.value = ''; plantillaEl.value = '';
+    limpiarExcel();
     campanaEl.value = ''; usuarioEl.value = ''; replyEmailEl.value = '';
     idMensajeEl.value = ''; idCampanaEl.value = '';
     delete campanaEl.dataset.auto;
     confirmarReenvioEl.checked = false; horarioNuevo.poner(null);
     plantillaSelEl.value = ''; pintarVariables([]);
     clearResult(); rowCount.textContent = '0 filas';
+    if (!envioEnCurso) avanceEl.hidden = true;
     updateCharCounter();
     document.getElementById('duplicateFlag').className = 'em-duplicate-flag';
     showToast('🧹 Limpiado', 'info', 2000);
@@ -1174,7 +1407,14 @@
   function abrirEdicion(row) {
     document.getElementById('editProgId').textContent = row.id;
     document.getElementById('editProgCampana').value = row.campana || '';
-    document.getElementById('editProgQuery').value = row.consulta_sql || '';
+    // Con Excel la base va guardada en la programación: no se cambia y solo puede ser simple.
+    const excel = row.origen === 'excel';
+    editCard.dataset.excel = excel ? '1' : '';
+    document.getElementById('editProgQueryField').style.display = excel ? 'none' : '';
+    document.getElementById('editProgExcelAviso').style.display = excel ? '' : 'none';
+    document.getElementById('editProgExcelArchivo').textContent = excel ? (row.consulta_sql || '').replace(/^Excel: /, '') : '';
+    document.querySelector('#horarioEdicion [data-h="tipo"] option[value="recurrente"]').disabled = excel;
+    document.getElementById('editProgQuery').value = excel ? '' : (row.consulta_sql || '');
     document.getElementById('editProgAsunto').value = row.asunto || '';
     document.getElementById('editProgReply').value = row.reply_email || '';
     document.getElementById('editProgPlantilla').value = row.plantilla || '';
@@ -1200,9 +1440,10 @@
   document.getElementById('editProgCerrar').addEventListener('click', () => { editCard.style.display = 'none'; });
   document.getElementById('editProgGuardar').addEventListener('click', async function() {
     const id = document.getElementById('editProgId').textContent;
+    const excel = editCard.dataset.excel === '1';
     const payload = {
       campana: document.getElementById('editProgCampana').value.trim(),
-      query: document.getElementById('editProgQuery').value.trim(),
+      query: excel ? '' : document.getElementById('editProgQuery').value.trim(),
       asunto: document.getElementById('editProgAsunto').value.trim(),
       reply_email: document.getElementById('editProgReply').value.trim(),
       plantilla: document.getElementById('editProgPlantilla').value.trim(),
@@ -1211,7 +1452,7 @@
       id_campana: document.getElementById('editProgIdCampana').value.trim(),
       ...horarioEdicion.datos()
     };
-    if (faltantes(payload, { conFecha: true })) return;
+    if (faltantes(payload, { conFecha: true, conBase: !excel })) return;
     try {
       setLoading(this, true);
       const resp = await fetch(`/api/email/programaciones/${encodeURIComponent(id)}`, {
@@ -1267,6 +1508,7 @@
         </div>
         <div class="prog-cuando">${cuando}</div>
         ${row.asunto ? `<div class="prog-mensaje" title="${escapeHtml(row.asunto)}"><i class="fas fa-envelope"></i> ${escapeHtml(row.asunto)}</div>` : ''}
+        ${row.origen === 'excel' ? `<small style="display:block;"><i class="fas fa-file-excel"></i> ${escapeHtml(row.consulta_sql || 'Excel')}</small>` : ''}
         ${row.id_mensaje || row.id_campana ? `<small style="display:block;">ID mensaje: <b>${escapeHtml(row.id_mensaje || '—')}</b> · ID campaña: <b>${escapeHtml(row.id_campana || '—')}</b></small>` : ''}
         <div class="prog-datos">
           <div class="prog-dato"><b>${row.ultimo_enviados ?? '—'}</b>Enviados</div>
